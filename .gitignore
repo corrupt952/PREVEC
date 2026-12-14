@@ -1,0 +1,16 @@
+.claude/
+.DS_Store
+*.tmp
+third_party/
+.venv/
+__pycache__/
+*.pyc
+tmp/
+/prevec_pack
+/test_prevec_lane
+/test_prevec_pack
+/test_prevec_mode
+/test_prevec_ggml_metal
+*.gguf
+*.pvx
+*.partial.*

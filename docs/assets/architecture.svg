@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 396" width="880" height="396" role="img" aria-labelledby="title desc">
+  <title id="title">PREVEC bit split and .pvx file layout</title>
+  <desc id="desc">A BF16 weight is reduced to n + m bits using a per-row base exponent, then split into a core of n bits and a delta of m bits. With both splits, 8+4 and 6+6, n + m = 12 bits. A weight that does not fit the range is an outlier, and its group of 16 weights is kept as BF16 in a separate table. Reading only the core gives an approximate weight. Reading core and delta gives the original BF16 weights, bit for bit. The lower half shows the .pvx file: a 64-byte header, a table with 112 bytes per matrix, Region 0 (GGUF), Region A (core, base exponents of the rows and outlier table, resident in memory) and Region B (delta, in memory or read from SSD). Each region is aligned to 16 KiB. The split is 8+4 or 6+6.</desc>
+
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .heading { font-size: 15px; font-weight: 600; fill: #24292f; }
+      .label { font-size: 14px; font-weight: 600; fill: #24292f; }
+      .sub { font-size: 12.5px; fill: #57606a; }
+      .blue { fill: #0969da; }
+      .amber { fill: #7d4e00; }
+    </style>
+    <marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 7 4 L 0 7 z" fill="#24292f"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 7 4 L 0 7 z" fill="#0969da"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="879" height="395" rx="4" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+
+  <text x="24" y="30" class="sans heading">1. Splitting one weight into n + m bits (8+4 or 6+6: n + m = 12), and recovering it</text>
+
+  <rect x="24" y="46" width="140" height="54" rx="2" fill="#f6f8fa" stroke="#24292f" stroke-width="1.2"/>
+  <text x="94" y="68" text-anchor="middle" class="sans label">BF16 weight</text>
+  <text x="94" y="87" text-anchor="middle" class="mono sub">16 bits</text>
+
+  <line x1="164" y1="73" x2="262" y2="73" stroke="#24292f" stroke-width="1.2" marker-end="url(#arr)"/>
+  <text x="213" y="64" text-anchor="middle" class="sans sub">per-row base</text>
+  <text x="213" y="92" text-anchor="middle" class="sans sub">n + m bits</text>
+
+  <rect x="266" y="46" width="140" height="54" rx="2" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
+  <text x="336" y="68" text-anchor="middle" class="sans label blue">core: n bits</text>
+  <text x="336" y="87" text-anchor="middle" class="sans sub">Region A</text>
+
+  <rect x="406" y="46" width="110" height="54" rx="2" fill="#fff8c5" stroke="#9a6700" stroke-width="1.2"/>
+  <text x="461" y="68" text-anchor="middle" class="sans label amber">delta: m bits</text>
+  <text x="461" y="87" text-anchor="middle" class="sans sub">Region B</text>
+
+  <rect x="556" y="46" width="300" height="54" rx="2" fill="#f6f8fa" stroke="#57606a" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="706" y="68" text-anchor="middle" class="sans label">outlier: weight out of range</text>
+  <text x="706" y="87" text-anchor="middle" class="sans sub">its group of 16 stays BF16 in a separate table</text>
+
+  <path d="M 300 100 L 300 128" fill="none" stroke="#0969da" stroke-width="1.3" marker-end="url(#arr-blue)"/>
+  <path d="M 380 100 L 380 114 L 480 114 L 480 128" fill="none" stroke="#24292f" stroke-width="1.3" marker-end="url(#arr)"/>
+  <path d="M 480 100 L 480 114" fill="none" stroke="#24292f" stroke-width="1.3"/>
+
+  <rect x="24" y="132" width="410" height="58" rx="2" fill="#ffffff" stroke="#0969da" stroke-width="1.2"/>
+  <text x="229" y="156" text-anchor="middle" class="sans label blue">Read core only: approximate weight</text>
+  <text x="229" y="177" text-anchor="middle" class="sans sub">used to draft, then verified with the delta</text>
+
+  <rect x="446" y="132" width="410" height="58" rx="2" fill="#ffffff" stroke="#24292f" stroke-width="1.2"/>
+  <text x="651" y="156" text-anchor="middle" class="sans label">Read core + delta: exact BF16</text>
+  <text x="651" y="177" text-anchor="middle" class="sans sub">the weights match the original bit for bit</text>
+
+  <line x1="24" y1="212" x2="856" y2="212" stroke="#d0d7de" stroke-width="1"/>
+
+  <text x="24" y="240" class="sans heading">2. .pvx file layout (each region aligned to 16 KiB)</text>
+
+  <rect x="24" y="258" width="110" height="56" fill="#f6f8fa" stroke="#24292f" stroke-width="1.2"/>
+  <text x="79" y="281" text-anchor="middle" class="sans label">Header</text>
+  <text x="79" y="300" text-anchor="middle" class="mono sub">64 B · PVX1</text>
+
+  <rect x="134" y="258" width="150" height="56" fill="#f6f8fa" stroke="#24292f" stroke-width="1.2"/>
+  <text x="209" y="281" text-anchor="middle" class="sans label">Table</text>
+  <text x="209" y="300" text-anchor="middle" class="sans sub">112 B per matrix</text>
+
+  <rect x="284" y="258" width="170" height="56" fill="#f6f8fa" stroke="#24292f" stroke-width="1.2"/>
+  <text x="369" y="281" text-anchor="middle" class="sans label">Region 0</text>
+  <text x="369" y="300" text-anchor="middle" class="sans sub">GGUF (metadata etc.)</text>
+
+  <rect x="454" y="258" width="190" height="56" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
+  <text x="549" y="281" text-anchor="middle" class="sans label blue">Region A</text>
+  <text x="549" y="300" text-anchor="middle" class="sans sub">core, row bases, outliers</text>
+
+  <rect x="644" y="258" width="212" height="56" fill="#fff8c5" stroke="#9a6700" stroke-width="1.2"/>
+  <text x="750" y="281" text-anchor="middle" class="sans label amber">Region B</text>
+  <text x="750" y="300" text-anchor="middle" class="sans sub">delta</text>
+
+  <path d="M 549 314 L 549 336" fill="none" stroke="#0969da" stroke-width="1.2" marker-end="url(#arr-blue)"/>
+  <text x="549" y="356" text-anchor="middle" class="sans sub">resident in memory</text>
+  <path d="M 750 314 L 750 336" fill="none" stroke="#9a6700" stroke-width="1.2" marker-end="url(#arr)"/>
+  <text x="750" y="356" text-anchor="middle" class="sans sub">in memory, or read from SSD</text>
+
+  <text x="24" y="382" class="sans sub">Regions A and B alone restore the BF16 matrix weights.</text>
+  <text x="856" y="382" text-anchor="end" class="sans sub">Split: 8+4 or 6+6</text>
+</svg>

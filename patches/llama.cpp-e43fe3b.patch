@@ -1,0 +1,4017 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index f377f44..8970979 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml.h"
+ #include "ggml-cpp.h"
++#include "ggml-prevec.h"
+ #include "gguf.h"
+ 
+ #include "build-info.h"
+@@ -1195,15 +1196,31 @@ common_decision_type common_get_decision_type(const struct llama_model * model)
+     return common_decision_type_from_string(buf);
+ }
+ 
+-common_gguf_info common_get_gguf_info(const std::string & fname) {
+-    common_gguf_info info;
+-
+-    struct gguf_init_params gguf_params = {
++struct gguf_context * common_gguf_init_metadata(const std::string & fname) {
++    const struct gguf_init_params gguf_params = {
+         /* .no_alloc = */ true,
+         /* .ctx      = */ nullptr,
+     };
+ 
+-    gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
++    if (FILE * file = ggml_fopen(fname.c_str(), "rb")) {
++        ggml_prevec_header header;
++        const bool is_container = std::fread(&header, 1, sizeof(header), file) == sizeof(header) && ggml_prevec_is_container(&header);
++        struct gguf_context * metadata = nullptr;
++        if (is_container && std::fseek(file, (long) header.region0_offset, SEEK_SET) == 0) {
++            metadata = gguf_init_from_file_ptr(file, gguf_params);
++        }
++        std::fclose(file);
++        if (is_container) {
++            return metadata;
++        }
++    }
++    return gguf_init_from_file(fname.c_str(), gguf_params);
++}
++
++common_gguf_info common_get_gguf_info(const std::string & fname) {
++    common_gguf_info info;
++
++    gguf_context_ptr gguf_ctx(common_gguf_init_metadata(fname));
+     if (!gguf_ctx) {
+         return info; // missing or unreadable file
+     }
+diff --git a/common/common.h b/common/common.h
+index 6f13389..cdc62c5 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1026,6 +1026,9 @@ struct common_gguf_info {
+ 
+ common_gguf_info common_get_gguf_info(const std::string & fname);
+ 
++// the metadata of a GGUF file, or of the GGUF inside a .pvx container
++struct gguf_context * common_gguf_init_metadata(const std::string & fname);
++
+ // note: defines the model, context, samplers, ets. lifetimes
+ struct common_init_result {
+     common_init_result(common_params & params, bool model_only = false);
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 93513c9..eea0aed 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3009,12 +3009,7 @@ common_speculative_type common_speculative_type_from_name(const std::string & na
+ }
+ 
+ std::vector<common_speculative_type> common_speculative_types_from_gguf(const std::string & path) {
+-    struct gguf_init_params gguf_params = {
+-        /* .no_alloc = */ true,
+-        /* .ctx      = */ nullptr,
+-    };
+-
+-    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
++    gguf_context_ptr gguf_ctx(common_gguf_init_metadata(path));
+     if (!gguf_ctx) {
+         return {};
+     }
+diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
+index 1990440..f1f4e20 100644
+--- a/ggml/CMakeLists.txt
++++ b/ggml/CMakeLists.txt
+@@ -341,6 +341,7 @@ set(GGML_PUBLIC_HEADERS
+     include/ggml-cuda.h
+     include/ggml-opt.h
+     include/ggml-metal.h
++    include/ggml-prevec.h
+     include/ggml-rpc.h
+     include/ggml-virtgpu.h
+     include/ggml-sycl.h
+diff --git a/ggml/include/ggml-prevec.h b/ggml/include/ggml-prevec.h
+new file mode 100644
+index 0000000..0537199
+--- /dev/null
++++ b/ggml/include/ggml-prevec.h
+@@ -0,0 +1,122 @@
++#pragma once
++
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#define GGML_PREVEC_MAGIC        "PVX1"
++#define GGML_PREVEC_VERSION      1
++#define GGML_PREVEC_REGION_ALIGN 16384
++#define GGML_PREVEC_PART_ALIGN   64
++#define GGML_PREVEC_COL_ALIGN    32
++#define GGML_PREVEC_SIDE_BYTES   32
++
++struct ggml_prevec_header {
++    char     magic[4];
++    uint32_t version;
++    uint32_t n_entries;
++    uint16_t a_bits;
++    uint16_t b_bits;
++    uint64_t region0_offset;
++    uint64_t region0_size;
++    uint64_t region_a_offset;
++    uint64_t region_a_size;
++    uint64_t region_b_offset;
++    uint64_t region_b_size;
++};
++
++struct ggml_prevec_entry {
++    char     name[64];
++    uint32_t rows;
++    uint32_t cols;
++    uint32_t expert;
++    uint32_t n_side;
++    uint64_t base_exp_offset;
++    uint64_t a_offset;
++    uint64_t side_offset;
++    uint64_t b_offset;
++};
++
++static_assert(sizeof(struct ggml_prevec_header) == 64, "the header of a .pvx file has 64 bytes");
++static_assert(sizeof(struct ggml_prevec_entry) == 112, "a table entry of a .pvx file has 112 bytes");
++
++static inline uint64_t ggml_prevec_bytes_a(const struct ggml_prevec_header * h, const struct ggml_prevec_entry * e) {
++    return (uint64_t) e->rows * e->cols / 8 * h->a_bits;
++}
++
++static inline uint64_t ggml_prevec_bytes_b(const struct ggml_prevec_header * h, const struct ggml_prevec_entry * e) {
++    return (uint64_t) e->rows * e->cols / 8 * h->b_bits;
++}
++
++// one lane even if no lane is in the side table: its offset is bound to a kernel and has to be inside the buffer
++static inline uint64_t ggml_prevec_bytes_side(const struct ggml_prevec_entry * e) {
++    return (e->n_side > 0 ? (uint64_t) e->n_side : 1) * GGML_PREVEC_SIDE_BYTES;
++}
++
++static inline bool ggml_prevec_is_inside(uint64_t offset, uint64_t size, uint64_t region_offset, uint64_t region_size) {
++    return offset >= region_offset && size <= region_size && offset - region_offset <= region_size - size;
++}
++
++static inline bool ggml_prevec_is_part(uint64_t offset, uint64_t size, uint64_t region_offset, uint64_t region_size) {
++    return offset % GGML_PREVEC_PART_ALIGN == 0 && ggml_prevec_is_inside(offset, size, region_offset, region_size);
++}
++
++static inline uint64_t ggml_prevec_part_end(uint64_t offset, uint64_t size) {
++    return (offset + size + GGML_PREVEC_PART_ALIGN - 1) / GGML_PREVEC_PART_ALIGN * GGML_PREVEC_PART_ALIGN;
++}
++
++static inline bool ggml_prevec_is_container(const struct ggml_prevec_header * h) {
++    return memcmp(h->magic, GGML_PREVEC_MAGIC, sizeof(h->magic)) == 0;
++}
++
++static inline const char * ggml_prevec_check_header(const struct ggml_prevec_header * h, uint64_t file_size) {
++    if (!ggml_prevec_is_container(h)) {
++        return "not a .pvx container";
++    }
++    if (h->version != GGML_PREVEC_VERSION) {
++        return "another version of the format, pack the model again";
++    }
++    if ((h->a_bits != 8 && h->a_bits != 6) || h->a_bits + h->b_bits != 12) {
++        return "a split other than 8+4 and 6+6, pack the model again";
++    }
++    if (h->n_entries == 0) {
++        return "no packed matrix";
++    }
++    const uint64_t table_end = sizeof(*h) + (uint64_t) h->n_entries * sizeof(struct ggml_prevec_entry);
++    const uint64_t offsets[3] = { h->region0_offset, h->region_a_offset, h->region_b_offset };
++    const uint64_t sizes[3]   = { h->region0_size,   h->region_a_size,   h->region_b_size   };
++    uint64_t end = table_end;
++    for (int i = 0; i < 3; ++i) {
++        if (sizes[i] == 0 || offsets[i] % GGML_PREVEC_REGION_ALIGN != 0 || offsets[i] < end ||
++            !ggml_prevec_is_inside(offsets[i], sizes[i], 0, file_size)) {
++            return "incomplete or damaged, copy or download it again";
++        }
++        end = offsets[i] + sizes[i];
++    }
++    return NULL;
++}
++
++static inline const char * ggml_prevec_check_entry(const struct ggml_prevec_header * h, const struct ggml_prevec_entry * e) {
++    if (memchr(e->name, '\0', sizeof(e->name)) == NULL) {
++        return "name";
++    }
++    if (e->rows == 0 || e->cols == 0 || e->cols % GGML_PREVEC_COL_ALIGN != 0) {
++        return "shape";
++    }
++    if (!ggml_prevec_is_part(e->base_exp_offset, e->rows, h->region_a_offset, h->region_a_size)) {
++        return "base_exp";
++    }
++    if (!ggml_prevec_is_part(e->a_offset, ggml_prevec_bytes_a(h, e), h->region_a_offset, h->region_a_size) ||
++        e->a_offset != ggml_prevec_part_end(e->base_exp_offset, e->rows)) {
++        return "a";
++    }
++    if (!ggml_prevec_is_part(e->side_offset, ggml_prevec_bytes_side(e), h->region_a_offset, h->region_a_size) ||
++        e->side_offset != ggml_prevec_part_end(e->a_offset, ggml_prevec_bytes_a(h, e))) {
++        return "side";
++    }
++    if (!ggml_prevec_is_part(e->b_offset, ggml_prevec_bytes_b(h, e), h->region_b_offset, h->region_b_size)) {
++        return "b";
++    }
++    return NULL;
++}
+diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
+index 587ff56..b870b70 100644
+--- a/ggml/src/ggml-metal/CMakeLists.txt
++++ b/ggml/src/ggml-metal/CMakeLists.txt
+@@ -76,6 +76,7 @@ set(METALLIB_KERNEL_SOURCES
+     kernels/argsort.metal
+     kernels/pool.metal
+     kernels/misc.metal
++    kernels/prevec.metal
+ )
+ 
+ if (GGML_METAL_EMBED_LIBRARY)
+@@ -246,10 +247,19 @@ else()
+             VERBATIM
+         )
+ 
++        set(AIR_PREVEC_TENSOR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/prevec_tensor.air")
++        add_custom_command(
++            OUTPUT ${AIR_PREVEC_TENSOR}
++            COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS_TENSOR} -DGGML_METAL_HAS_TENSOR -DGGML_METAL_HAS_BF16 -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels/prevec.metal -o ${AIR_PREVEC_TENSOR}
++            DEPENDS kernels/prevec.metal kernels/common.h kernels/dequantize.h ${METALLIB_COMMON} ggml-metal-impl.h
++            COMMENT "Compiling kernels/prevec.metal (tensor API)"
++            VERBATIM
++        )
++
+         add_custom_command(
+             OUTPUT ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
+-            COMMAND xcrun -sdk ${METAL_SDK} metallib ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} -o ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
+-            DEPENDS ${AIR_MM_TENSOR} ${AIR_FA_TENSOR}
++            COMMAND xcrun -sdk ${METAL_SDK} metallib ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_PREVEC_TENSOR} -o ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
++            DEPENDS ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_PREVEC_TENSOR}
+             COMMENT "Linking tensor API Metal kernels into ggml-tensor.metallib"
+         )
+ 
+@@ -262,7 +272,7 @@ else()
+         COMMAND rm -f ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-common.h
+         COMMAND rm -f ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-metal-impl.h
+         COMMAND rm -rf ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels
+-        DEPENDS ${AIR_FILES} ${AIR_MM_TENSOR} ${AIR_FA_TENSOR}
++        DEPENDS ${AIR_FILES} ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_PREVEC_TENSOR}
+         COMMENT "Linking Metal kernels into default.metallib"
+     )
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
+index b538b1a..4de6ce7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.h
++++ b/ggml/src/ggml-metal/ggml-metal-context.h
+@@ -33,6 +33,7 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx);
+ 
+ void ggml_metal_set_n_cb            (ggml_metal_t ctx, int n_cb);
+ void ggml_metal_set_abort_callback  (ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data);
++void ggml_metal_set_prevec_mode     (ggml_metal_t ctx, uint32_t mode);
+ 
+ bool ggml_metal_supports_family     (ggml_metal_t ctx, int family);
+ void ggml_metal_capture_next_compute(ggml_metal_t ctx);
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index b350677..b75a54b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -79,6 +79,9 @@ struct ggml_metal {
+     ggml_abort_callback abort_callback;
+     void *              abort_callback_data;
+ 
++    uint32_t                 prevec_mode;
++    ggml_metal_prevec_ring_t prevec_ring;
++
+     // error state - set when a command buffer fails during synchronize
+     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+     bool has_error;
+@@ -175,6 +178,8 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+ 
+         res->has_error = false;
+ 
++        res->prevec_mode = GGML_METAL_PREVEC_MODE_EXACT;
++
+         res->gf = nil;
+         res->encode_async = nil;
+         for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+@@ -237,6 +242,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
+ 
+     Block_release(ctx->encode_async);
+ 
++    ggml_metal_prevec_ring_free(ctx->prevec_ring);
++
+     //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
+ 
+     dispatch_release(ctx->d_queue);
+@@ -471,6 +478,31 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+     }
+ }
+ 
++// the command buffers are checked and released by ggml_metal_synchronize
++static id<MTLCommandBuffer> ggml_metal_encode_range(ggml_metal_t ctx, struct ggml_cgraph * gf, int begin, int end, const struct ggml_metal_prevec_run * run) {
++    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++    id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++    [cmd_buf retain];
++    [cmd_buf enqueue];
++
++    ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, begin, end, ctx->use_concurrency, false, ctx->debug_graph, run);
++
++    for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
++        const int res = ggml_metal_op_encode(ctx_op, idx);
++        if (res == 0) {
++            break;
++        }
++        idx += res - 1;
++    }
++
++    ggml_metal_op_free(ctx_op);
++
++    [cmd_buf commit];
++    [ctx->cmd_bufs_ext addObject:cmd_buf];
++    ctx->cmd_buf_last = cmd_buf;
++    return cmd_buf;
++}
++
+ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+     if (ctx->has_error) {
+         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
+@@ -563,6 +595,96 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         // short-hand
+         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+ 
++        const struct ggml_metal_prevec_run prevec_run = { .mode = ctx->prevec_mode };
++
++        if (ggml_metal_prevec_seen()) {
++            int * prevec_nodes =(int *) malloc((size_t) gf->n_nodes * sizeof(int));
++            int n_prevec = 0;
++            size_t slot_size = 0;
++            if (!prevec_nodes) {
++                GGML_LOG_ERROR("%s: out of memory\n", __func__);
++                return GGML_STATUS_ALLOC_FAILED;
++            }
++            for (int i = 0; i < gf->n_nodes; ++i) {
++                struct ggml_tensor * node = gf->nodes[i];
++                if (!ggml_metal_prevec_can_read(node)) {
++                    GGML_LOG_ERROR("%s: '%s' (%s) reads a weight of a .pvx container in a way that is not supported\n", __func__, node->name, ggml_op_name(node->op));
++                    free(prevec_nodes);
++                    return GGML_STATUS_FAILED;
++                }
++                const size_t need = ggml_metal_prevec_ring_need(node, ctx->prevec_mode);
++                if (need > 0) {
++                    prevec_nodes[n_prevec++] = i;
++                    slot_size = MAX(slot_size, need);
++                }
++            }
++
++            // the other paths below do not read the deltas from the SSD and would use those of another tensor
++            if (n_prevec > 0 && (n_cb != 1 || ctx->abort_callback != NULL || use_capture)) {
++                GGML_LOG_ERROR("%s: LLAMA_PREVEC_COLD_SSD needs one command buffer, no abort callback and no capture\n", __func__);
++                free(prevec_nodes);
++                return GGML_STATUS_FAILED;
++            }
++
++            if (n_prevec > 0) {
++                // the GPU may still read the slots for the previous graph
++                if (ctx->cmd_buf_last) {
++                    [ctx->cmd_buf_last waitUntilCompleted];
++                }
++                if (ggml_metal_prevec_ring_slot_bytes(ctx->prevec_ring) < slot_size) {
++                    ggml_metal_prevec_ring_free(ctx->prevec_ring);
++                    ctx->prevec_ring = ggml_metal_prevec_ring_init(ctx->dev, slot_size);
++                    if (!ctx->prevec_ring) {
++                        free(prevec_nodes);
++                        return GGML_STATUS_ALLOC_FAILED;
++                    }
++                }
++
++                struct ggml_metal_prevec_run run = prevec_run;
++                id<MTLCommandBuffer> slot_cb[2] = { nil, nil };
++                ggml_metal_prevec_ring_prefetch(ctx->prevec_ring, 0, (const struct ggml_metal_prevec_desc *) gf->nodes[prevec_nodes[0]]->src[0]->extra);
++
++                int seg_start = 0;
++                for (int k = 0; k < n_prevec; ++k) {
++                    const int p_idx     = prevec_nodes[k];
++                    const int cur_slot  = k & 1;
++                    const int next_slot = cur_slot ^ 1;
++                    const struct ggml_metal_prevec_desc * desc = (const struct ggml_metal_prevec_desc *) gf->nodes[p_idx]->src[0]->extra;
++
++                    if (!ggml_metal_prevec_ring_wait(ctx->prevec_ring, cur_slot, desc, &run)) {
++                        for (int s = 0; s < 2; ++s) {
++                            if (slot_cb[s] != nil) {
++                                [slot_cb[s] waitUntilCompleted];
++                            }
++                        }
++                        ggml_metal_prevec_ring_drain(ctx->prevec_ring);
++                        free(prevec_nodes);
++                        return GGML_STATUS_FAILED;
++                    }
++
++                    slot_cb[cur_slot] = ggml_metal_encode_range(ctx, gf, seg_start, p_idx + 1, &run);
++                    seg_start = p_idx + 1;
++
++                    if (k + 1 < n_prevec) {
++                        if (slot_cb[next_slot] != nil) {
++                            [slot_cb[next_slot] waitUntilCompleted];
++                            slot_cb[next_slot] = nil;
++                        }
++                        ggml_metal_prevec_ring_prefetch(ctx->prevec_ring, next_slot,
++                            (const struct ggml_metal_prevec_desc *) gf->nodes[prevec_nodes[k + 1]]->src[0]->extra);
++                    }
++                }
++
++                if (seg_start < gf->n_nodes) {
++                    ggml_metal_encode_range(ctx, gf, seg_start, gf->n_nodes, &prevec_run);
++                }
++
++                free(prevec_nodes);
++                return GGML_STATUS_SUCCESS;
++            }
++            free(prevec_nodes);
++        }
++
+         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
+         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
+         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+@@ -577,30 +699,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 }
+                 i1 = MIN(i1, gf->n_nodes);
+ 
+-                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+-                [cmd_buf retain];
+-                [cmd_buf enqueue];
+-
+-                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
+-                        ctx->use_concurrency, false, ctx->debug_graph);
+-
+-                for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+-                    const int res = ggml_metal_op_encode(ctx_op, idx);
+-                    if (res == 0) {
+-                        break;
+-                    }
+-
+-                    idx += res - 1;
+-                }
+-
+-                ggml_metal_op_free(ctx_op);
+-
+-                [cmd_buf commit];
+-
+-                // checked and released by ggml_metal_synchronize
+-                [ctx->cmd_bufs_ext addObject:cmd_buf];
+-
+-                ctx->cmd_buf_last = cmd_buf;
++                ggml_metal_encode_range(ctx, gf, i0, i1, &prevec_run);
+ 
+                 i0 = i1;
+             }
+@@ -805,6 +904,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+ 
+         id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+ 
++        const struct ggml_metal_prevec_run prevec_run = { .mode = ctx->prevec_mode };
++
+         ggml_metal_op_t ctx_op = ggml_metal_op_init(
+             ctx->dev,
+             cmd_buf,
+@@ -814,7 +915,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+             idx_end,
+             ctx->use_concurrency,
+             ctx->capture_compute == 0,
+-            ctx->debug_graph);
++            ctx->debug_graph,
++            &prevec_run);
+ 
+         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+             const int res = ggml_metal_op_encode(ctx_op, idx);
+@@ -838,6 +940,12 @@ void ggml_metal_set_abort_callback(ggml_metal_t ctx, ggml_abort_callback abort_c
+     ctx->abort_callback_data = user_data;
+ }
+ 
++void ggml_metal_set_prevec_mode(ggml_metal_t ctx, uint32_t mode) {
++    GGML_ASSERT(mode <= GGML_METAL_PREVEC_MODE_VERIFY);
++
++    ctx->prevec_mode = mode;
++}
++
+ bool ggml_metal_supports_family(ggml_metal_t ctx, int family) {
+     GGML_ASSERT(ctx->dev != nil);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index f5a13f4..c78c664 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -109,6 +109,64 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(gg
+     return res;
+ }
+ 
++static ggml_metal_pipeline_with_params ggml_metal_library_get_prevec_pipeline(ggml_metal_library_t lib, const char * name) {
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_lane(ggml_metal_library_t lib, uint32_t split, bool is_exact, uint32_t n_col) {
++    char name[64];
++    if (!is_exact) {
++        snprintf(name, sizeof(name), "kernel_prevec_gemv_draft_%u", split);
++    } else if (n_col == 1) {
++        snprintf(name, sizeof(name), "kernel_prevec_gemv_exact_%u", split);
++    } else {
++        snprintf(name, sizeof(name), "kernel_prevec_gemv_exact_%u_batch%u", split, n_col);
++    }
++    return ggml_metal_library_get_prevec_pipeline(lib, name);
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_dequant(ggml_metal_library_t lib, uint32_t split, bool is_exact) {
++    char name[64];
++    snprintf(name, sizeof(name), "kernel_prevec_dequant_%s_%u", is_exact ? "exact" : "draft", split);
++    return ggml_metal_library_get_prevec_pipeline(lib, name);
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mm(ggml_metal_library_t lib, uint32_t split, int64_t n_col) {
++    const bool m32 = n_col <= 128;
++    char name[64];
++    snprintf(name, sizeof(name), "kernel_prevec_mul_mm_exact_%u%s", split, m32 ? "_m32" : "");
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_prevec_pipeline(lib, name);
++    res.nr0  =m32 ? 32 : SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
++    res.nr1  = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
++    res.nsg  = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
++    res.smem = 2 * res.nr0 * 64 * sizeof(uint16_t);
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_moe(ggml_metal_library_t lib, uint32_t split, bool is_exact) {
++    char name[64];
++    snprintf(name, sizeof(name), "kernel_prevec_mul_mv_id_%s_%u", is_exact ? "exact" : "draft", split);
++    return ggml_metal_library_get_prevec_pipeline(lib, name);
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mm_id(ggml_metal_library_t lib, uint32_t split) {
++    char name[64];
++    snprintf(name, sizeof(name), "kernel_prevec_mul_mm_id_tensor_exact_%u", split);
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_prevec_pipeline(lib, name);
++    res.smem = 12288;
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_dequant_draft_moe(ggml_metal_library_t lib, uint32_t split) {
++    char name[64];
++    snprintf(name, sizeof(name), "kernel_prevec_dequant_draft_%u_moe", split);
++    return ggml_metal_library_get_prevec_pipeline(lib, name);
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d(ggml_metal_library_t lib, const ggml_tensor * op, ggml_op_pool op_pool) {
+     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
+     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32 && op->src[0]->type == op->type);
+@@ -937,6 +995,67 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(
+     return pipeline;
+ }
+ 
++static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mv_mma(ggml_metal_library_t lib, uint32_t split, int nsg, int nt, int rt, bool add) {
++    char base[128];
++    char name[128];
++
++    snprintf(base, sizeof(base), "kernel_prevec_mul_mv_mma_exact_%u_nt%d_rt%d", split, nt, rt);
++    snprintf(name, sizeof(name), "%s_nsg=%d_add=%d", base, nsg, add ? 1 : 0);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_int16(cv, (int16_t) nsg, FC_MUL_MV_MMA + 0);
++        ggml_metal_cv_set_bool (cv, add,           FC_MUL_MV_MMA + 5);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    res.nsg  = nsg;
++    res.smem = ggml_metal_mul_mv_mma_smem(nsg, nt, rt, false);
++    res.nr0  = GGML_METAL_MMA_TILE * nt;
++    res.nr1  = GGML_METAL_MMA_TILE * rt;
++
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mv_mma_auto(ggml_metal_library_t lib, uint32_t split, const ggml_tensor * op, bool add) {
++    ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
++
++    auto pipeline = ggml_metal_library_get_pipeline_prevec_mul_mv_mma(lib, split, tiling.nsg, tiling.nt, tiling.rt, add);
++    while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg * 32) {
++        tiling.nsg /= 2;
++        pipeline = ggml_metal_library_get_pipeline_prevec_mul_mv_mma(lib, split, tiling.nsg, tiling.nt, tiling.rt, add);
++    }
++
++    return pipeline;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mv_ext(ggml_metal_library_t lib, uint32_t split, int nsg, int nxpsg, int r1ptg) {
++    char base[128];
++    char name[128];
++
++    snprintf(base, sizeof(base), "kernel_prevec_mul_mv_ext_exact_%u_r1_%d", split, r1ptg);
++    snprintf(name, sizeof(name), "%s_nsg=%d_nxpsg=%d", base, nsg, nxpsg);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_int16(cv, (int16_t) nsg,   FC_MUL_MV + 0);
++        ggml_metal_cv_set_int16(cv, (int16_t) nxpsg, FC_MUL_MV + 1);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 32ac36e..42819f8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -110,6 +110,14 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_base              (ggml_metal_library_t lib, enum ggml_op op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy               (ggml_metal_library_t lib, enum ggml_type tsrc, enum ggml_type tdst);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale     (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_dequant     (ggml_metal_library_t lib, uint32_t split, bool is_exact);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_lane        (ggml_metal_library_t lib, uint32_t split, bool is_exact, uint32_t n_col);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mm      (ggml_metal_library_t lib, uint32_t split, int64_t n_col);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mv_mma_auto(ggml_metal_library_t lib, uint32_t split, const struct ggml_tensor * op, bool add);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mv_ext  (ggml_metal_library_t lib, uint32_t split, int nsg, int nxpsg, int r1ptg);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_moe         (ggml_metal_library_t lib, uint32_t split, bool is_exact);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_mul_mm_id   (ggml_metal_library_t lib, uint32_t split);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_prevec_dequant_draft_moe(ggml_metal_library_t lib, uint32_t split);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d           (ggml_metal_library_t lib, const struct ggml_tensor * op, enum ggml_op_pool op_pool);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op, enum ggml_op_pool op_pool);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows          (ggml_metal_library_t lib, enum ggml_type tsrc);
+@@ -385,6 +393,36 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
+ //
+ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
+ 
++struct ggml_metal_prevec_desc;
++struct ggml_metal_prevec_moe_desc;
++struct ggml_metal_prevec_run;
++
++// kept_bytes: GPU memory for the weights of the model that are not packed
++void * ggml_metal_prevec_load(ggml_metal_device_t dev, const char * path, bool core_only, size_t kept_bytes);
++// GPU memory that ggml_metal_prevec_load would use now, and that a loaded file uses, with the SSD slots of one backend and the scratch buffer of a draft
++size_t ggml_metal_prevec_estimate(ggml_metal_device_t dev, const char * path, bool core_only, size_t kept_bytes);
++size_t ggml_metal_prevec_size(const void * ctx);
++const struct ggml_prevec_entry * ggml_metal_prevec_entries(const void * ctx, uint32_t * n_entries);
++bool   ggml_metal_prevec_attach_tensor(void * ctx, struct ggml_tensor * tensor);
++void   ggml_metal_prevec_attach_kept(struct ggml_tensor * const * tensors, size_t n_tensors);
++void * ggml_metal_prevec_get_scratch_buf(void * ctx_owner, size_t needed_bytes);
++bool   ggml_metal_prevec_can_read(const struct ggml_tensor * node);
++bool   ggml_metal_prevec_seen(void);
++void   ggml_metal_prevec_free(void * ctx);
++
++// two slots in memory for the matrices whose Region B is read from the SSD. Each backend has its own
++typedef struct ggml_metal_prevec_ring * ggml_metal_prevec_ring_t;
++
++// the slot size that the node needs, 0 if it does not read from the SSD
++size_t ggml_metal_prevec_ring_need(const struct ggml_tensor * node, uint32_t mode);
++
++ggml_metal_prevec_ring_t ggml_metal_prevec_ring_init(ggml_metal_device_t dev, size_t slot_size);
++void   ggml_metal_prevec_ring_free      (ggml_metal_prevec_ring_t ring);
++size_t ggml_metal_prevec_ring_slot_bytes(ggml_metal_prevec_ring_t ring);
++void   ggml_metal_prevec_ring_prefetch  (ggml_metal_prevec_ring_t ring, int slot, const struct ggml_metal_prevec_desc * desc);
++bool   ggml_metal_prevec_ring_wait      (ggml_metal_prevec_ring_t ring, int slot, const struct ggml_metal_prevec_desc * desc, struct ggml_metal_prevec_run * run);
++void   ggml_metal_prevec_ring_drain     (ggml_metal_prevec_ring_t ring);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 2d7ae55..ffaf3f7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2,6 +2,7 @@
+ #import "ggml-metal-fusion.h"
+ 
+ #import "ggml-impl.h"
++#import "ggml-prevec.h"
+ #import "ggml-backend-impl.h"
+ #import "ggml-metal-impl.h"
+ #import "ggml-metal-common.h"
+@@ -10,7 +11,13 @@
+ 
+ #include <Metal/Metal.h>
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
+ #include <stdatomic.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ #ifndef TARGET_OS_VISION
+ #define TARGET_OS_VISION 0
+@@ -151,7 +158,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
+     X(UPSCALE,         upscale)        \
+     X(ARGSORT,         argsort)        \
+     X(POOL,            pool)           \
+-    X(MISC,            misc)
++    X(MISC,            misc)           \
++    X(PREVEC,          prevec)
+ 
+ enum ggml_metal_lib_kind {
+ #define X(e, s) GGML_METAL_LIB_##e,
+@@ -2035,6 +2043,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+         case GGML_OP_SOLVE_TRI:
+             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_MUL_MAT:
++            if (op->src[0]->extra && ((const struct ggml_metal_prevec_desc *) op->src[0]->extra)->magic == GGML_METAL_PREVEC_MAGIC) {
++                // no other backend can read these weights, ggml_metal_op_mul_mat_impl stops on what it does not support
++                return true;
++            }
+             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
+                 return false;
+             }
+@@ -2051,6 +2063,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                     has_simdgroup_reduction, op, true,
+                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
+         case GGML_OP_MUL_MAT_ID:
++            if (op->src[0]->extra &&
++                ((const struct ggml_metal_prevec_moe_desc *) op->src[0]->extra)->magic == GGML_METAL_PREVEC_MOE_MAGIC) {
++                return true;
++            }
+             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
+                 return false;
+             }
+@@ -2864,3 +2880,888 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
+ 
+     return res;
+ }
++
++#define PREVEC_RING_SLOTS 2
++#define PREVEC_SSD_ALIGN  16384ULL
++
++static atomic_bool prevec_seen = false;
++
++static NSString * prevec_key(const char * name, uint32_t expert) {
++    return [NSString stringWithFormat:@"%s#%u", name, expert];
++}
++
++struct prevec_file {
++    int    fd;
++    size_t size;
++    bool   has_experts;
++    struct ggml_prevec_header                     header;
++    struct ggml_prevec_entry                    * entries;
++    NSMutableDictionary<NSString *, NSNumber *> * index;
++};
++
++static bool prevec_file_read(const char * path, struct prevec_file * f) {
++    struct ggml_prevec_header * h = &f->header;
++    struct stat st;
++    const bool   has_header = fstat(f->fd, &st) == 0 && pread(f->fd, h, sizeof(*h), 0) == (ssize_t) sizeof(*h);
++    const char * bad_header = has_header ? ggml_prevec_check_header(h, (uint64_t) st.st_size) : "not a .pvx container";
++    if (bad_header) {
++        GGML_LOG_ERROR("%s: '%s' cannot be loaded: %s\n", __func__, path, bad_header);
++        return false;
++    }
++    f->size = (size_t) st.st_size;
++
++    const size_t table_bytes = (size_t) h->n_entries * sizeof(*f->entries);
++    f->entries = (struct ggml_prevec_entry *) malloc(table_bytes);
++    if (!f->entries || pread(f->fd, f->entries, table_bytes, sizeof(*h)) != (ssize_t) table_bytes) {
++        GGML_LOG_ERROR("%s: failed to read the table of '%s'\n", __func__, path);
++        return false;
++    }
++
++    f->index = [[NSMutableDictionary alloc] initWithCapacity:h->n_entries];
++    @autoreleasepool {
++        for (uint32_t i = 0; i < h->n_entries; ++i) {
++            const struct ggml_prevec_entry * e = &f->entries[i];
++            const char * bad = ggml_prevec_check_entry(h, e);
++            if (bad) {
++                GGML_LOG_ERROR("%s: table entry %u ('%.64s', expert %u) does not fit '%s': %s\n", __func__, i, e->name, e->expert, path, bad);
++                return false;
++            }
++            NSString * key = prevec_key(e->name, e->expert);
++            if (f->index[key]) {
++                GGML_LOG_ERROR("%s: '%s' has two table entries for '%s', expert %u\n", __func__, path, e->name, e->expert);
++                return false;
++            }
++            f->index[key] = @(i);
++            f->has_experts |= e->expert > 0;
++        }
++    }
++    return true;
++}
++
++static void prevec_file_close(struct prevec_file * f) {
++    free(f->entries);
++    [f->index release];
++    close(f->fd);
++}
++
++static bool prevec_file_open(const char * path, struct prevec_file * f) {
++    memset(f, 0, sizeof(*f));
++    f->fd = open(path, O_RDONLY);
++    if (f->fd < 0) {
++        GGML_LOG_ERROR("%s: failed to open '%s'\n", __func__, path);
++        return false;
++    }
++    if (!prevec_file_read(path, f)) {
++        prevec_file_close(f);
++        return false;
++    }
++    return true;
++}
++
++struct prevec_region {
++    void              * mapped;
++    size_t              size;
++    uint64_t            file_off;
++    ggml_metal_buffer_t buf;
++};
++
++struct ggml_metal_prevec_ctx {
++    struct prevec_file file;
++    int                ssd_fd;
++    bool               core_only;
++
++    struct prevec_region   a;
++    struct prevec_region * b;
++    uint32_t               n_b;
++    bool                 * on_ssd;
++    size_t                 slot_size;
++
++    struct ggml_metal_prevec_desc      * descs;
++    struct ggml_metal_prevec_moe_desc ** moe_descs;
++    uint32_t                             n_moe_descs;
++    uint32_t                             cap_moe_descs;
++
++    id<MTLDevice>                   mtl_dev;
++    pthread_mutex_t                 scratch_mtx;
++    NSMutableArray<id<MTLBuffer>> * scratch; // the last one is in use, command buffers may still read the others
++};
++
++static void prevec_entry_range_a(const struct ggml_prevec_header * h, const struct ggml_prevec_entry * e, uint64_t * lo, uint64_t * hi) {
++    *lo = MIN(e->base_exp_offset, MIN(e->a_offset, e->side_offset));
++    *hi = MAX(e->base_exp_offset + e->rows, e->a_offset + ggml_prevec_bytes_a(h, e));
++    *hi = MAX(*hi, e->side_offset + ggml_prevec_bytes_side(e));
++}
++
++static void prevec_entry_range_b(const struct ggml_prevec_header * h, const struct ggml_prevec_entry * e, uint64_t * lo, uint64_t * hi) {
++    *lo = e->b_offset;
++    *hi = e->b_offset + ggml_prevec_bytes_b(h, e);
++}
++
++static size_t prevec_max_tensor_size(const struct prevec_file * f, bool region_b) {
++    uint64_t res = 0;
++    @autoreleasepool {
++        NSMutableDictionary<NSString *, NSValue *> * ranges = [NSMutableDictionary dictionaryWithCapacity:f->header.n_entries];
++        for (uint32_t i = 0; i < f->header.n_entries; ++i) {
++            uint64_t lo, hi;
++            (region_b ? prevec_entry_range_b : prevec_entry_range_a)(&f->header, &f->entries[i], &lo, &hi);
++            NSString * name = prevec_key(f->entries[i].name, 0);
++            NSValue  * prev = ranges[name];
++            if (prev) {
++                lo = MIN(lo, (uint64_t) prev.rangeValue.location);
++                hi = MAX(hi, (uint64_t) NSMaxRange(prev.rangeValue));
++            }
++            ranges[name] = [NSValue valueWithRange:NSMakeRange((NSUInteger) lo, (NSUInteger) (hi - lo))];
++            res = MAX(res, hi - lo);
++        }
++    }
++    return (size_t) res;
++}
++
++static bool prevec_region_map(struct prevec_region * r, ggml_metal_device_t dev, int fd, uint64_t lo, uint64_t hi, size_t max_tensor_size) {
++    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
++    r->file_off = lo & ~(page - 1);
++    r->size     = (size_t) (((hi + page - 1) & ~(page - 1)) - r->file_off);
++    // ggml_metal_buffer_map splits a larger region into buffers that overlap by one tensor, and has no check of its own
++    const size_t max_size = dev->props.max_buffer_size;
++    const size_t overlap  = max_tensor_size + 2*page;
++    if (r->size > max_size && (overlap >= max_size || r->size / (max_size - overlap) >= GGML_METAL_MAX_BUFFERS)) {
++        GGML_LOG_ERROR("%s: a tensor of %.2f GiB does not fit in the Metal buffers of this GPU (%.2f GiB)\n",
++            __func__, (double) max_tensor_size / (1024.0 * 1024.0 * 1024.0), (double) max_size / (1024.0 * 1024.0 * 1024.0));
++        return false;
++    }
++    r->mapped = mmap(NULL, r->size, PROT_READ, MAP_SHARED, fd, (off_t) r->file_off);
++    if (r->mapped == MAP_FAILED) {
++        GGML_LOG_ERROR("%s: mmap failed (offset=%llu, size=%.2f GiB)\n", __func__, (unsigned long long) r->file_off, (double) r->size / (1024.0 * 1024.0 * 1024.0));
++        r->mapped = NULL;
++        return false;
++    }
++    madvise(r->mapped, r->size, MADV_WILLNEED);
++    r->buf = ggml_metal_buffer_map(dev, r->mapped, r->size, max_tensor_size);
++    return r->buf != NULL;
++}
++
++static void prevec_region_free(struct prevec_region * r) {
++    if (r->buf) {
++        ggml_metal_buffer_free(r->buf);
++    }
++    if (r->mapped) {
++        munmap(r->mapped, r->size);
++    }
++}
++
++static void * prevec_region_view(const struct prevec_region * r, uint64_t lo, uint64_t hi, uint64_t * base) {
++    for (int i = 0; r->buf && i < r->buf->n_buffers; ++i) {
++        const uint64_t off = r->file_off + (uint64_t) ((const char *) r->buf->buffers[i].data - (const char *) r->mapped);
++        if (lo >= off && hi <= off + r->buf->buffers[i].size) {
++            *base = off;
++            return (void *) r->buf->buffers[i].metal;
++        }
++    }
++    return NULL;
++}
++
++static void * prevec_view_b(const struct ggml_metal_prevec_ctx * ctx, uint64_t lo, uint64_t hi, uint64_t * base) {
++    for (uint32_t i = 0; i < ctx->n_b; ++i) {
++        void * buf = prevec_region_view(&ctx->b[i], lo, hi, base);
++        if (buf) {
++            return buf;
++        }
++    }
++    return NULL;
++}
++
++static size_t prevec_ring_bytes(const struct ggml_prevec_header * h, const struct ggml_prevec_entry * e) {
++    uint64_t lo, hi;
++    prevec_entry_range_b(h, e, &lo, &hi);
++    lo &= ~(PREVEC_SSD_ALIGN - 1ULL);
++    return (size_t) ((hi - lo + PREVEC_SSD_ALIGN - 1ULL) & ~(PREVEC_SSD_ALIGN - 1ULL));
++}
++
++// Both ring slots have the size of the largest matrix that is read from the SSD. Keeping the few larger ones in memory
++// can take less than the slots they would need: pick the slot size with the smallest sum.
++static size_t prevec_ring_slot_size(const struct prevec_file * f) {
++    const uint32_t n = f->header.n_entries;
++    size_t best = 0, best_sum = SIZE_MAX;
++    for (uint32_t i = 0; i < n; ++i) {
++        const size_t cap = prevec_ring_bytes(&f->header, &f->entries[i]);
++        if (cap == best) {
++            continue;
++        }
++        size_t sum = PREVEC_RING_SLOTS * cap;
++        for (uint32_t k = 0; k < n; ++k) {
++            const size_t bytes = prevec_ring_bytes(&f->header, &f->entries[k]);
++            sum += bytes > cap ? bytes : 0;
++        }
++        if (sum < best_sum || (sum == best_sum && cap < best)) {
++            best     = cap;
++            best_sum = sum;
++        }
++    }
++    return best;
++}
++
++static bool prevec_use_ssd(ggml_metal_device_t dev, const struct prevec_file * f, bool core_only, size_t kept_bytes) {
++    if (core_only) {
++        return false;
++    }
++    const char * env = getenv("LLAMA_PREVEC_COLD_SSD");
++    if (env && (strcmp(env, "0") == 0 || strcmp(env, "1") == 0)) {
++        return env[0] == '1';
++    }
++    if (f->has_experts) {
++        return false;
++    }
++    size_t mem_free = 0, mem_total = 0;
++    ggml_metal_device_get_memory(dev, &mem_free, &mem_total);
++    return mem_total > 0 && f->header.region_a_size + f->header.region_b_size + kept_bytes > mem_free;
++}
++
++// what a draft expands at a time: the largest matrix except the output, or all experts of a tensor. Exact experts are never expanded
++static size_t prevec_scratch_size(const struct prevec_file * f, bool core_only) {
++    size_t res = 0;
++    @autoreleasepool {
++        NSCountedSet<NSString *> * names = [NSCountedSet set];
++        for (uint32_t i = 0; i < f->header.n_entries; ++i) {
++            const struct ggml_prevec_entry * e = &f->entries[i];
++            if (strcmp(e->name, "output.weight") == 0) {
++                continue;
++            }
++            NSString * name = prevec_key(e->name, 0);
++            [names addObject:name];
++            res = MAX(res, (core_only ? [names countForObject:name] : 1) * (size_t) e->rows * e->cols * sizeof(uint16_t));
++        }
++    }
++    return res;
++}
++
++// the few-row MMA kernel reads 64 weights per step, so an exact pass over 4 to 16 columns expands a matrix of another width
++static size_t prevec_exact_scratch_size(const struct prevec_file * f) {
++    size_t need = 0;
++    @autoreleasepool {
++        NSCountedSet<NSString *> * names = [NSCountedSet set];
++        for (uint32_t i = 0; i < f->header.n_entries; ++i) {
++            [names addObject:prevec_key(f->entries[i].name, 0)];
++        }
++        for (uint32_t i = 0; i < f->header.n_entries; ++i) {
++            const struct ggml_prevec_entry * e = &f->entries[i];
++            if (e->cols % 64 != 0 && [names countForObject:prevec_key(e->name, 0)] == 1) {
++                need = MAX(need, (size_t) e->rows * e->cols * sizeof(uint16_t));
++            }
++        }
++    }
++    return need > 0 ? MAX(need, prevec_scratch_size(f, false)) : 0;
++}
++
++struct prevec_ring_req {
++    int      fd;
++    uint64_t file_off;
++    size_t   read_len;
++    size_t   need_bytes;
++};
++
++enum prevec_slot_state {
++    PREVEC_SLOT_IDLE,
++    PREVEC_SLOT_READING,
++    PREVEC_SLOT_READY,
++    PREVEC_SLOT_FAILED,
++};
++
++struct ggml_metal_prevec_ring {
++    ggml_metal_buffer_t buf;
++    size_t              slot_size;
++
++    pthread_t              thread;
++    pthread_mutex_t        mtx;
++    pthread_cond_t         cond;
++    bool                   stop;
++    enum prevec_slot_state state[PREVEC_RING_SLOTS];
++    struct prevec_ring_req req[PREVEC_RING_SLOTS];
++};
++
++static void * prevec_ring_worker(void * arg) {
++    struct ggml_metal_prevec_ring * ring = (struct ggml_metal_prevec_ring *) arg;
++    pthread_mutex_lock(&ring->mtx);
++    for (;;) {
++        int s = 0;
++        while (s < PREVEC_RING_SLOTS && ring->state[s] != PREVEC_SLOT_READING) {
++            s++;
++        }
++        if (s == PREVEC_RING_SLOTS) {
++            if (ring->stop) {
++                break;
++            }
++            pthread_cond_wait(&ring->cond, &ring->mtx);
++            continue;
++        }
++        const struct prevec_ring_req req = ring->req[s];
++        uint8_t * dst = (uint8_t *) ring->buf->all_data + (size_t) s * ring->slot_size;
++        pthread_mutex_unlock(&ring->mtx);
++
++        size_t done = 0;
++        bool ok = true;
++        while (done < req.read_len) {
++            ssize_t n = pread(req.fd, dst + done, req.read_len - done, (off_t)(req.file_off + done));
++            if (n < 0) {
++                if (errno == EINTR) {
++                    continue;
++                }
++                ok = false;
++                break;
++            }
++            if (n == 0) {
++                break;
++            }
++            done += (size_t) n;
++        }
++        if (done < req.need_bytes) {
++            ok = false;
++        }
++
++        pthread_mutex_lock(&ring->mtx);
++        ring->state[s] = ok ? PREVEC_SLOT_READY : PREVEC_SLOT_FAILED;
++        pthread_cond_broadcast(&ring->cond);
++    }
++    pthread_mutex_unlock(&ring->mtx);
++    return NULL;
++}
++
++ggml_metal_prevec_ring_t ggml_metal_prevec_ring_init(ggml_metal_device_t dev, size_t slot_size) {
++    struct ggml_metal_prevec_ring * ring = (struct ggml_metal_prevec_ring *) calloc(1, sizeof(*ring));
++    if (!ring) {
++        return NULL;
++    }
++    ring->slot_size = slot_size;
++    ring->buf       = ggml_metal_buffer_init(dev, PREVEC_RING_SLOTS * slot_size, true);
++    if (!ring->buf || !ring->buf->is_shared) {
++        GGML_LOG_ERROR("%s: failed to allocate %d slots of %.2f MiB for the SSD\n", __func__, PREVEC_RING_SLOTS, (double) slot_size / (1024.0 * 1024.0));
++        if (ring->buf) {
++            ggml_metal_buffer_free(ring->buf);
++        }
++        free(ring);
++        return NULL;
++    }
++    pthread_mutex_init(&ring->mtx, NULL);
++    pthread_cond_init(&ring->cond, NULL);
++    if (pthread_create(&ring->thread, NULL, prevec_ring_worker, ring) != 0) {
++        GGML_LOG_ERROR("%s: failed to start the thread that reads the SSD\n", __func__);
++        pthread_cond_destroy(&ring->cond);
++        pthread_mutex_destroy(&ring->mtx);
++        ggml_metal_buffer_free(ring->buf);
++        free(ring);
++        return NULL;
++    }
++    return ring;
++}
++
++void ggml_metal_prevec_ring_free(ggml_metal_prevec_ring_t ring) {
++    if (!ring) {
++        return;
++    }
++    pthread_mutex_lock(&ring->mtx);
++    ring->stop = true;
++    pthread_cond_broadcast(&ring->cond);
++    pthread_mutex_unlock(&ring->mtx);
++    pthread_join(ring->thread, NULL);
++    pthread_cond_destroy(&ring->cond);
++    pthread_mutex_destroy(&ring->mtx);
++    ggml_metal_buffer_free(ring->buf);
++    free(ring);
++}
++
++size_t ggml_metal_prevec_ring_slot_bytes(ggml_metal_prevec_ring_t ring) {
++    return ring ? ring->slot_size : 0;
++}
++
++void * ggml_metal_prevec_load(ggml_metal_device_t dev, const char * path, bool core_only, size_t kept_bytes) {
++    if (!path || path[0] == '\0') {
++        return NULL;
++    }
++
++    id<MTLDevice> mtl_dev = dev ? dev->mtl_device : nil;
++    if (mtl_dev == nil) {
++        GGML_LOG_ERROR("%s: failed to acquire Metal device\n", __func__);
++        return NULL;
++    }
++    if (!dev->props.has_tensor) {
++        GGML_LOG_ERROR("%s: '%s' needs the Metal tensor API (Apple M5 or newer), which this GPU or environment does not have\n", __func__, path);
++        return NULL;
++    }
++
++    struct prevec_file f;
++    if (!prevec_file_open(path, &f)) {
++        return NULL;
++    }
++    const struct ggml_prevec_header * h = &f.header;
++    const char * env = getenv("LLAMA_PREVEC_COLD_SSD");
++    if (env && env[0] != '\0' && strcmp(env, "0") != 0 && strcmp(env, "1") != 0) {
++        GGML_LOG_WARN("%s: LLAMA_PREVEC_COLD_SSD takes 1 or 0, ignoring '%s'\n", __func__, env);
++    }
++    const bool use_ssd = prevec_use_ssd(dev, &f, core_only, kept_bytes);
++    if (use_ssd && f.has_experts) {
++        GGML_LOG_ERROR("%s: '%s' is a mixture-of-experts model, and the SSD configuration does not support them: unset LLAMA_PREVEC_COLD_SSD\n", __func__, path);
++        prevec_file_close(&f);
++        return NULL;
++    }
++
++    struct ggml_metal_prevec_ctx * ctx = (struct ggml_metal_prevec_ctx *) calloc(1, sizeof(*ctx));
++    if (!ctx) {
++        prevec_file_close(&f);
++        return NULL;
++    }
++    atomic_store(&prevec_seen, true);
++    ctx->file      = f;
++    ctx->ssd_fd    = -1;
++    ctx->core_only = core_only;
++    ctx->mtl_dev   = mtl_dev;
++    ctx->scratch   = [[NSMutableArray alloc] init];
++    pthread_mutex_init(&ctx->scratch_mtx, NULL);
++    ctx->descs     = (struct ggml_metal_prevec_desc *) calloc(h->n_entries, sizeof(*ctx->descs));
++    ctx->on_ssd    = (bool *) calloc(h->n_entries, sizeof(*ctx->on_ssd));
++    ctx->b         = (struct prevec_region *) calloc(h->n_entries, sizeof(*ctx->b));
++    if (!ctx->descs || !ctx->on_ssd || !ctx->b) {
++        ggml_metal_prevec_free(ctx);
++        return NULL;
++    }
++
++    if (!prevec_region_map(&ctx->a, dev, f.fd, h->region_a_offset, h->region_a_offset + h->region_a_size, prevec_max_tensor_size(&f, false))) {
++        GGML_LOG_ERROR("%s: failed to map Region A of '%s'\n", __func__, path);
++        ggml_metal_prevec_free(ctx);
++        return NULL;
++    }
++
++    size_t b_in_memory = 0;
++    if (use_ssd) {
++        ctx->ssd_fd = open(path, O_RDONLY);
++        if (ctx->ssd_fd < 0) {
++            GGML_LOG_ERROR("%s: failed to open '%s' for the SSD\n", __func__, path);
++            ggml_metal_prevec_free(ctx);
++            return NULL;
++        }
++        if (fcntl(ctx->ssd_fd, F_NOCACHE, 1) != 0) {
++            GGML_LOG_WARN("%s: fcntl(F_NOCACHE) failed for '%s' (errno=%d)\n", __func__, path, errno);
++        }
++        ctx->slot_size = prevec_ring_slot_size(&f);
++        for (uint32_t i = 0; i < h->n_entries; ++i) {
++            ctx->on_ssd[i] = prevec_ring_bytes(h, &f.entries[i]) <= ctx->slot_size;
++            if (ctx->on_ssd[i]) {
++                continue;
++            }
++            uint64_t lo, hi;
++            prevec_entry_range_b(h, &f.entries[i], &lo, &hi);
++            if (!prevec_region_map(&ctx->b[ctx->n_b++], dev, f.fd, lo, hi, (size_t) (hi - lo))) {
++                GGML_LOG_ERROR("%s: failed to map a part of Region B of '%s'\n", __func__, path);
++                ggml_metal_prevec_free(ctx);
++                return NULL;
++            }
++            b_in_memory += ctx->b[ctx->n_b - 1].size;
++        }
++    } else if (!core_only) {
++        ctx->n_b = 1;
++        if (!prevec_region_map(&ctx->b[0], dev, f.fd, h->region_b_offset, h->region_b_offset + h->region_b_size, prevec_max_tensor_size(&f, true))) {
++            GGML_LOG_ERROR("%s: failed to map Region B of '%s'\n", __func__, path);
++            ggml_metal_prevec_free(ctx);
++            return NULL;
++        }
++        b_in_memory = ctx->b[0].size;
++    }
++
++    GGML_LOG_INFO("%s: loaded '%s' (%u tensors, split=%u+%u, mode=%s), in memory: Region A=%.2f GiB, Region B=%.2f GiB\n",
++        __func__, path, h->n_entries, h->a_bits, h->b_bits, core_only ? "draft" : "exact",
++        (double) ctx->a.size / (1024.0 * 1024.0 * 1024.0), (double) b_in_memory / (1024.0 * 1024.0 * 1024.0));
++    if (use_ssd) {
++        GGML_LOG_INFO("%s: COLD-SSD: %.2f GiB of Region B is read from the SSD, %d slots of %.2f MiB\n", __func__,
++            ((double) h->region_b_size - (double) b_in_memory) / (1024.0 * 1024.0 * 1024.0), PREVEC_RING_SLOTS, (double) ctx->slot_size / (1024.0 * 1024.0));
++    }
++
++    return ctx;
++}
++
++size_t ggml_metal_prevec_estimate(ggml_metal_device_t dev, const char * path, bool core_only, size_t kept_bytes) {
++    struct prevec_file f;
++    if (!dev || !path || !prevec_file_open(path, &f)) {
++        return 0;
++    }
++    size_t res = f.header.region_a_size;
++    if (core_only) {
++        res += prevec_scratch_size(&f, core_only);
++    } else if (prevec_use_ssd(dev, &f, core_only, kept_bytes)) {
++        const size_t slot_size = prevec_ring_slot_size(&f);
++        res += PREVEC_RING_SLOTS * slot_size;
++        for (uint32_t i = 0; i < f.header.n_entries; ++i) {
++            const size_t bytes = prevec_ring_bytes(&f.header, &f.entries[i]);
++            res += bytes > slot_size ? bytes : 0;
++        }
++    } else {
++        res += f.header.region_b_size;
++    }
++    if (!core_only) {
++        res += prevec_exact_scratch_size(&f);
++    }
++    prevec_file_close(&f);
++    return res;
++}
++
++size_t ggml_metal_prevec_size(const void * vctx) {
++    const struct ggml_metal_prevec_ctx * ctx = (const struct ggml_metal_prevec_ctx *) vctx;
++    size_t res = ctx->a.size + PREVEC_RING_SLOTS * ctx->slot_size + (ctx->core_only ? prevec_scratch_size(&ctx->file, true) : prevec_exact_scratch_size(&ctx->file));
++    for (uint32_t i = 0; i < ctx->n_b; ++i) {
++        res += ctx->b[i].size;
++    }
++    return res;
++}
++
++const struct ggml_prevec_entry * ggml_metal_prevec_entries(const void * vctx, uint32_t * n_entries) {
++    const struct ggml_metal_prevec_ctx * ctx = (const struct ggml_metal_prevec_ctx *) vctx;
++    *n_entries = ctx->file.header.n_entries;
++    return ctx->file.entries;
++}
++
++static uint32_t prevec_split(const struct prevec_file * f) {
++    return f->header.a_bits * 10U + f->header.b_bits;
++}
++
++static bool ggml_metal_prevec_attach_experts(struct ggml_metal_prevec_ctx * ctx, struct ggml_tensor * tensor);
++
++bool ggml_metal_prevec_attach_tensor(void * vctx, struct ggml_tensor * tensor) {
++    if (!vctx || !tensor) {
++        return false;
++    }
++    struct ggml_metal_prevec_ctx * ctx = (struct ggml_metal_prevec_ctx *) vctx;
++    if (tensor->ne[2] > 1) {
++        return ggml_metal_prevec_attach_experts(ctx, tensor);
++    }
++    const char * name = ggml_get_name(tensor);
++    NSNumber * idx_num = nil;
++    @autoreleasepool {
++        idx_num = ctx->file.index[prevec_key(name, 0)];
++    }
++    if (!idx_num) {
++        return false;
++    }
++    const uint32_t i = [idx_num unsignedIntValue];
++    const struct ggml_prevec_entry * e = &ctx->file.entries[i];
++    if (tensor->ne[0] != (int64_t) e->cols || tensor->ne[1] != (int64_t) e->rows || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
++        GGML_LOG_WARN("%s: shape mismatch for '%s' (gguf=%lldx%lld, prevec=%ux%u)\n",
++            __func__, name, (long long) tensor->ne[1], (long long) tensor->ne[0], e->rows, e->cols);
++        return false;
++    }
++
++    uint64_t lo, hi, base_a = 0, base_b = 0;
++    prevec_entry_range_a(&ctx->file.header, e, &lo, &hi);
++    void * buf_a = prevec_region_view(&ctx->a, lo, hi, &base_a);
++    prevec_entry_range_b(&ctx->file.header, e, &lo, &hi);
++    void * buf_b = prevec_view_b(ctx, lo, hi, &base_b);
++    if (!buf_a || (!buf_b && !ctx->on_ssd[i] && !ctx->core_only)) {
++        GGML_LOG_ERROR("%s: '%s' is not inside one Metal buffer\n", __func__, name);
++        return false;
++    }
++
++    struct ggml_metal_prevec_desc * d = &ctx->descs[i];
++    d->magic        = GGML_METAL_PREVEC_MAGIC;
++    d->core_only    = ctx->core_only;
++    d->split        = prevec_split(&ctx->file);
++    d->rows         = e->rows;
++    d->cols         = e->cols;
++    d->base_exp_off = e->base_exp_offset - base_a;
++    d->a_off        = e->a_offset        - base_a;
++    d->side_off     = e->side_offset     - base_a;
++    if (ctx->on_ssd[i]) {
++        base_b          = lo & ~(PREVEC_SSD_ALIGN - 1ULL);
++        d->ssd_file_off = base_b;
++        d->ssd_bytes    = hi - base_b;
++    }
++    if (!ctx->core_only) {
++        d->b_off    = e->b_offset - base_b;
++    }
++    d->mtl_a_buf    = buf_a;
++    d->mtl_b_buf    = buf_b;
++    d->ctx_owner    = ctx;
++    tensor->extra   = d;
++    return true;
++}
++
++static bool ggml_metal_prevec_attach_experts(struct ggml_metal_prevec_ctx * ctx, struct ggml_tensor * tensor) {
++    const char * tensor_name = ggml_get_name(tensor);
++    if (tensor->ne[2] <= 1 || tensor->ne[3] != 1 || (tensor->ne[0] % GGML_PREVEC_COL_ALIGN) != 0) {
++        return false;
++    }
++    const uint32_t cols     = (uint32_t) tensor->ne[0];
++    const uint32_t rows     = (uint32_t) tensor->ne[1];
++    const uint32_t n_expert = (uint32_t) tensor->ne[2];
++
++    const size_t entries_bytes = (size_t) n_expert * sizeof(ggml_metal_prevec_expert_entry);
++    ggml_metal_prevec_expert_entry * entries = (ggml_metal_prevec_expert_entry *) calloc(n_expert, sizeof(*entries));
++    if (!entries) {
++        return false;
++    }
++
++    const struct ggml_prevec_entry ** experts = (const struct ggml_prevec_entry **) calloc(n_expert, sizeof(*experts));
++    uint64_t lo_a = UINT64_MAX, hi_a = 0, lo_b = UINT64_MAX, hi_b = 0, base_a = 0, base_b = 0;
++    bool ok = experts != NULL;
++    @autoreleasepool {
++        for (uint32_t ex = 0; ok && ex < n_expert; ++ex) {
++            NSNumber * idx_num = ctx->file.index[prevec_key(tensor_name, ex)];
++            if (!idx_num) {
++                ok = false;
++                break;
++            }
++            const struct ggml_prevec_entry * e = &ctx->file.entries[[idx_num unsignedIntValue]];
++            if (e->rows != rows || e->cols != cols) {
++                GGML_LOG_WARN("%s: MoE shape mismatch for '%s' (gguf=%ux%u, prevec=%ux%u)\n",
++                    __func__, tensor_name, rows, cols, e->rows, e->cols);
++                ok = false;
++                break;
++            }
++            uint64_t lo, hi;
++            prevec_entry_range_a(&ctx->file.header, e, &lo, &hi);
++            lo_a = MIN(lo_a, lo);
++            hi_a = MAX(hi_a, hi);
++            prevec_entry_range_b(&ctx->file.header, e, &lo, &hi);
++            lo_b = MIN(lo_b, lo);
++            hi_b = MAX(hi_b, hi);
++            experts[ex] = e;
++        }
++    }
++    void * buf_a = ok ? prevec_region_view(&ctx->a, lo_a, hi_a, &base_a) : NULL;
++    void * buf_b = ok ? prevec_view_b(ctx, lo_b, hi_b, &base_b) : NULL;
++    if (ok && (!buf_a || (!buf_b && !ctx->core_only))) {
++        GGML_LOG_ERROR("%s: the experts of '%s' are not inside one Metal buffer\n", __func__, tensor_name);
++        ok = false;
++    }
++    for (uint32_t ex = 0; ok && ex < n_expert; ++ex) {
++        const struct ggml_prevec_entry * e = experts[ex];
++        entries[ex].base_exp_off = e->base_exp_offset - base_a;
++        entries[ex].a_off        = e->a_offset        - base_a;
++        entries[ex].side_off     = e->side_offset     - base_a;
++        entries[ex].b_off        = buf_b ? e->b_offset - base_b : 0;
++    }
++    free(experts);
++    if (!ok) {
++        free(entries);
++        return false;
++    }
++
++    id<MTLBuffer> entries_buf = [ctx->mtl_dev newBufferWithBytes:entries length:entries_bytes options:MTLResourceStorageModeShared];
++    free(entries);
++    if (entries_buf == nil) {
++        GGML_LOG_ERROR("%s: failed to allocate MoE expert entry buffer for '%s'\n", __func__, tensor_name);
++        return false;
++    }
++
++    struct ggml_metal_prevec_moe_desc * d = (struct ggml_metal_prevec_moe_desc *) calloc(1, sizeof(*d));
++    if (!d) {
++        [entries_buf release];
++        return false;
++    }
++    if (ctx->n_moe_descs >= ctx->cap_moe_descs) {
++        const uint32_t new_cap = ctx->cap_moe_descs == 0 ? 160U : ctx->cap_moe_descs * 2U;
++        struct ggml_metal_prevec_moe_desc ** grown = (struct ggml_metal_prevec_moe_desc **)
++            realloc(ctx->moe_descs, (size_t) new_cap * sizeof(*grown));
++        if (!grown) {
++            free(d);
++            [entries_buf release];
++            return false;
++        }
++        ctx->moe_descs     = grown;
++        ctx->cap_moe_descs = new_cap;
++    }
++
++    d->magic           = GGML_METAL_PREVEC_MOE_MAGIC;
++    d->core_only       = ctx->core_only;
++    d->split           = prevec_split(&ctx->file);
++    d->rows            = rows;
++    d->cols            = cols;
++    d->n_expert        = n_expert;
++    d->mtl_a_buf       = buf_a;
++    d->mtl_b_buf       = buf_b;
++    d->mtl_entries_buf = (void *) entries_buf;
++    d->ctx_owner       = ctx;
++
++    ctx->moe_descs[ctx->n_moe_descs++] = d;
++    tensor->extra = d;
++    return true;
++}
++
++// one matrix that is not computed like a single token is enough to lose the same bits, and every column reads the matrix again:
++// it is all of them or none, and only if all are small like an expert router. A tied output made drafting 11% slower
++void ggml_metal_prevec_attach_kept(struct ggml_tensor * const * tensors, size_t n_tensors) {
++    static uint32_t magic = GGML_METAL_PREVEC_KEPT_MAGIC;
++    for (size_t i = 0; i < n_tensors; ++i) {
++        if (ggml_nbytes(tensors[i]) > 8*1024*1024) {
++            return;
++        }
++    }
++    atomic_store(&prevec_seen, true);
++    for (size_t i = 0; i < n_tensors; ++i) {
++        tensors[i]->extra = &magic;
++    }
++}
++
++void * ggml_metal_prevec_get_scratch_buf(void * ctx_owner, size_t needed_bytes) {
++    if (!ctx_owner || needed_bytes == 0) {
++        return NULL;
++    }
++    struct ggml_metal_prevec_ctx * ctx = (struct ggml_metal_prevec_ctx *) ctx_owner;
++    pthread_mutex_lock(&ctx->scratch_mtx);
++    id<MTLBuffer> buf = [ctx->scratch lastObject];
++    if (buf == nil || buf.length < needed_bytes) {
++        const size_t bytes = MAX(needed_bytes, prevec_scratch_size(&ctx->file, ctx->core_only));
++        buf = [ctx->mtl_dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
++        if (buf == nil) {
++            GGML_LOG_ERROR("%s: failed to allocate %.2f MiB PREVEC scratch buffer\n", __func__, (double) bytes / (1024.0 * 1024.0));
++        } else {
++            GGML_LOG_INFO("%s: allocated a PREVEC scratch buffer of %.2f MiB\n", __func__, (double) bytes / (1024.0 * 1024.0));
++            [ctx->scratch addObject:buf];
++            [buf release];
++        }
++    }
++    pthread_mutex_unlock(&ctx->scratch_mtx);
++    return (void *) buf;
++}
++
++bool ggml_metal_prevec_seen(void) {
++    return atomic_load(&prevec_seen);
++}
++
++static uint32_t prevec_magic(const struct ggml_tensor * tensor) {
++    return tensor->extra ? *(const uint32_t *) tensor->extra : 0;
++}
++
++static bool prevec_shapes_ok(const struct ggml_tensor * node, bool moe) {
++    const struct ggml_tensor * w = node->src[0];
++    const struct ggml_tensor * x = node->src[1];
++    bool ok = x && x->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
++        ggml_is_contiguous_rows(x) && ggml_is_contiguous_rows(node) && w->ne[3] == 1 && (x->nb[1] % 16) == 0;
++    if (ok && moe) {
++        const struct ggml_metal_prevec_moe_desc * desc = (const struct ggml_metal_prevec_moe_desc *) w->extra;
++        ok = w->ne[0] == (int64_t) desc->cols && w->ne[1] == (int64_t) desc->rows && w->ne[2] == (int64_t) desc->n_expert &&
++            (x->nb[2] % 16) == 0 && (desc->cols % GGML_PREVEC_COL_ALIGN) == 0;
++    } else if (ok) {
++        const struct ggml_metal_prevec_desc * desc = (const struct ggml_metal_prevec_desc *) w->extra;
++        ok = w->ne[0] == (int64_t) desc->cols && w->ne[1] == (int64_t) desc->rows && w->ne[2] == 1 &&
++            x->ne[2] == 1 && x->ne[3] == 1 && (desc->cols % GGML_PREVEC_COL_ALIGN) == 0;
++    }
++    if (!ok) {
++        GGML_LOG_ERROR("%s: '%s' (%s): the input has a shape or a layout that a packed weight does not support: src0=(%lld,%lld,%lld,%lld), src1=(%lld,%lld,%lld,%lld, type=%s, nb1=%zu, contiguous rows=%d)\n",
++            __func__, node->name, ggml_op_name(node->op),
++            (long long) w->ne[0], (long long) w->ne[1], (long long) w->ne[2], (long long) w->ne[3],
++            (long long) x->ne[0], (long long) x->ne[1], (long long) x->ne[2], (long long) x->ne[3],
++            ggml_type_name(x->type), x->nb[1], (int) ggml_is_contiguous_rows(x));
++    }
++    return ok;
++}
++
++// the data of a packed weight is only in the container: these two ops read it there, but not through a view
++bool ggml_metal_prevec_can_read(const struct ggml_tensor * node) {
++    const uint32_t readable = node->op == GGML_OP_MUL_MAT    ? GGML_METAL_PREVEC_MAGIC :
++                              node->op == GGML_OP_MUL_MAT_ID ? GGML_METAL_PREVEC_MOE_MAGIC : 0;
++    for (int i = 0; i < GGML_MAX_SRC; ++i) {
++        const struct ggml_tensor * src = node->src[i];
++        if (!src) {
++            continue;
++        }
++        const uint32_t magic = prevec_magic(src->view_src ? src->view_src : src);
++        if (magic != GGML_METAL_PREVEC_MAGIC && magic != GGML_METAL_PREVEC_MOE_MAGIC) {
++            continue;
++        }
++        if (src->view_src || i != 0 || magic != readable) {
++            return false;
++        }
++        // no kernel for the experts takes the inputs in full precision
++        if (magic == GGML_METAL_PREVEC_MOE_MAGIC && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
++            return false;
++        }
++        if (!prevec_shapes_ok(node, magic == GGML_METAL_PREVEC_MOE_MAGIC)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++size_t ggml_metal_prevec_ring_need(const struct ggml_tensor * node, uint32_t mode) {
++    if (node->op != GGML_OP_MUL_MAT || mode == GGML_METAL_PREVEC_MODE_DRAFT || prevec_magic(node->src[0]) != GGML_METAL_PREVEC_MAGIC) {
++        return 0;
++    }
++    const struct ggml_metal_prevec_desc * desc = (const struct ggml_metal_prevec_desc *) node->src[0]->extra;
++    return (size_t) ((desc->ssd_bytes + PREVEC_SSD_ALIGN - 1ULL) & ~(PREVEC_SSD_ALIGN - 1ULL));
++}
++
++void ggml_metal_prevec_ring_prefetch(ggml_metal_prevec_ring_t ring, int slot, const struct ggml_metal_prevec_desc * desc) {
++    const struct ggml_metal_prevec_ctx * ctx = (const struct ggml_metal_prevec_ctx *) desc->ctx_owner;
++    const uint64_t read_end = MIN(desc->ssd_file_off + ((desc->ssd_bytes + PREVEC_SSD_ALIGN - 1ULL) & ~(PREVEC_SSD_ALIGN - 1ULL)), (uint64_t) ctx->file.size);
++    const struct prevec_ring_req req = {
++        .fd         = ctx->ssd_fd,
++        .file_off   = desc->ssd_file_off,
++        .read_len   = (size_t) (read_end - desc->ssd_file_off),
++        .need_bytes = (size_t) desc->ssd_bytes,
++    };
++    GGML_ASSERT(req.read_len <= ring->slot_size);
++
++    pthread_mutex_lock(&ring->mtx);
++    GGML_ASSERT(ring->state[slot] == PREVEC_SLOT_IDLE);
++    ring->req[slot]   = req;
++    ring->state[slot] = PREVEC_SLOT_READING;
++    pthread_cond_broadcast(&ring->cond);
++    pthread_mutex_unlock(&ring->mtx);
++}
++
++bool ggml_metal_prevec_ring_wait(ggml_metal_prevec_ring_t ring, int slot, const struct ggml_metal_prevec_desc * desc, struct ggml_metal_prevec_run * run) {
++    pthread_mutex_lock(&ring->mtx);
++    while (ring->state[slot] == PREVEC_SLOT_READING) {
++        pthread_cond_wait(&ring->cond, &ring->mtx);
++    }
++    const bool ok = ring->state[slot] == PREVEC_SLOT_READY;
++    ring->state[slot] = PREVEC_SLOT_IDLE;
++    pthread_mutex_unlock(&ring->mtx);
++
++    if (!ok) {
++        GGML_LOG_ERROR("%s: failed to read Region B from the SSD (offset=%llu, size=%llu)\n",
++            __func__, (unsigned long long) desc->ssd_file_off, (unsigned long long) desc->ssd_bytes);
++        return false;
++    }
++    run->ring_desc = desc;
++    run->ring_buf  = (void *) ring->buf->buffers[0].metal;
++    run->ring_off  = (size_t) slot * ring->slot_size;
++    return true;
++}
++
++void ggml_metal_prevec_ring_drain(ggml_metal_prevec_ring_t ring) {
++    pthread_mutex_lock(&ring->mtx);
++    for (int s = 0; s < PREVEC_RING_SLOTS; ++s) {
++        while (ring->state[s] == PREVEC_SLOT_READING) {
++            pthread_cond_wait(&ring->cond, &ring->mtx);
++        }
++        ring->state[s] = PREVEC_SLOT_IDLE;
++    }
++    pthread_mutex_unlock(&ring->mtx);
++}
++
++void ggml_metal_prevec_free(void * vctx) {
++    if (!vctx) {
++        return;
++    }
++    struct ggml_metal_prevec_ctx * ctx = (struct ggml_metal_prevec_ctx *) vctx;
++    for (uint32_t i = 0; i < ctx->n_moe_descs; ++i) {
++        if (ctx->moe_descs[i]) {
++            if (ctx->moe_descs[i]->mtl_entries_buf) {
++                [(id<MTLBuffer>) ctx->moe_descs[i]->mtl_entries_buf release];
++            }
++            free(ctx->moe_descs[i]);
++        }
++    }
++    free(ctx->moe_descs);
++    [ctx->scratch release];
++    pthread_mutex_destroy(&ctx->scratch_mtx);
++    prevec_region_free(&ctx->a);
++    for (uint32_t i = 0; i < ctx->n_b; ++i) {
++        prevec_region_free(&ctx->b[i]);
++    }
++    free(ctx->b);
++    free(ctx->on_ssd);
++    if (ctx->ssd_fd >= 0) {
++        close(ctx->ssd_fd);
++    }
++    prevec_file_close(&ctx->file);
++    free(ctx->descs);
++    free(ctx);
++}
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index f2840d1..706a227 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml-metal-common.h"
+ #include "ggml-metal-device.h"
++#include "ggml-metal-impl.h"
+ 
+ #include "ggml-backend-impl.h"
+ #include "ggml-impl.h"
+@@ -823,7 +824,11 @@ static bool ggml_metal_fusion_check_mul_mat_add(
+         return false;
+     }
+ 
+-    return !ggml_metal_fusion_overlap(add, mm->src[0]) && !ggml_metal_fusion_overlap(add, mm->src[1]) &&
++    // PREVEC weights are read from their own buffers, the tensor itself has no data to overlap with
++    const struct ggml_metal_prevec_desc * prevec = (const struct ggml_metal_prevec_desc *) mm->src[0]->extra;
++    const bool is_prevec = prevec != nullptr && prevec->magic == GGML_METAL_PREVEC_MAGIC;
++
++    return (is_prevec || !ggml_metal_fusion_overlap(add, mm->src[0])) && !ggml_metal_fusion_overlap(add, mm->src[1]) &&
+         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
+ }
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 79c0c49..6769f4c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1489,4 +1489,85 @@ typedef struct {
+     int64_t ne;
+ } ggml_metal_kargs_silu_back;
+ 
++typedef struct {
++    uint32_t rows;
++    uint32_t cols;
++    uint64_t nb11;
++    uint64_t nb1;
++} ggml_metal_kargs_prevec;
++
++typedef struct {
++    uint32_t rows;
++    uint32_t cols;
++} ggml_metal_kargs_prevec_dequant;
++
++typedef struct {
++    uint64_t base_exp_off;
++    uint64_t a_off;
++    uint64_t side_off;
++    uint64_t b_off;
++} ggml_metal_prevec_expert_entry;
++
++typedef struct {
++    uint32_t rows;
++    uint32_t cols;
++    uint32_t n_expert;
++    uint32_t nei0;
++    uint32_t ne11;
++    uint64_t nbi1;
++    uint64_t nb11;
++    uint64_t nb12;
++    uint64_t nb1;
++    uint64_t nb2;
++} ggml_metal_kargs_prevec_moe;
++
++#ifndef __METAL_VERSION__
++#define GGML_METAL_PREVEC_MAGIC      0x50525643U
++#define GGML_METAL_PREVEC_MOE_MAGIC  0x5052564DU
++#define GGML_METAL_PREVEC_KEPT_MAGIC 0x5052564BU // a weight of a .pvx model that is not packed
++
++#define GGML_METAL_PREVEC_MODE_DRAFT  0U
++#define GGML_METAL_PREVEC_MODE_EXACT  1U
++#define GGML_METAL_PREVEC_MODE_VERIFY 2U // exact, for the columns that check a draft: never expands the weights to BF16
++
++struct ggml_metal_prevec_desc {
++    uint32_t magic;
++    uint32_t core_only;
++    uint32_t split; // 84 or 66, part of the names of the kernels
++    uint32_t rows;
++    uint32_t cols;
++    // Region A, offsets in mtl_a_buf
++    uint64_t base_exp_off;
++    uint64_t a_off;
++    uint64_t side_off;
++    // Region B, offset in mtl_b_buf, or in a slot of the ring if ssd_bytes > 0
++    uint64_t b_off;
++    uint64_t ssd_file_off;
++    uint64_t ssd_bytes;
++    void * mtl_a_buf;
++    void * mtl_b_buf; // NULL: only the cores are in memory, or Region B is read from the SSD
++    void * ctx_owner;
++};
++
++struct ggml_metal_prevec_run {
++    uint32_t mode;
++    const struct ggml_metal_prevec_desc * ring_desc; // the matrix whose Region B is in ring_buf
++    void * ring_buf;
++    size_t ring_off;
++};
++
++struct ggml_metal_prevec_moe_desc {
++    uint32_t magic;
++    uint32_t core_only;
++    uint32_t split;
++    uint32_t rows;
++    uint32_t cols;
++    uint32_t n_expert;
++    void * mtl_a_buf;
++    void * mtl_b_buf; // NULL: only the cores are in memory
++    void * mtl_entries_buf;
++    void * ctx_owner;
++};
++#endif
++
+ #endif // GGML_METAL_IMPL
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 23405cf..68d191e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml.h"
+ #include "ggml-impl.h"
++#include "ggml-prevec.h"
+ #include "ggml-backend-impl.h"
+ 
+ #include "ggml-metal-impl.h"
+@@ -41,7 +42,8 @@ struct ggml_metal_op {
+         int  idx_end,
+         bool use_concurrency,
+         bool use_capture,
+-        int  debug_graph) {
++        int  debug_graph,
++        const ggml_metal_prevec_run & prevec) {
+         this->dev             = dev;
+         this->lib             = ggml_metal_device_get_library(dev);
+         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
+@@ -52,6 +54,7 @@ struct ggml_metal_op {
+         this->use_concurrency = use_concurrency;
+         this->use_capture     = use_capture;
+         this->debug_graph     = debug_graph;
++        this->prevec          = prevec;
+         this->gf              = gf;
+ 
+         idxs.reserve(gf->n_nodes);
+@@ -114,6 +117,8 @@ struct ggml_metal_op {
+ 
+     int debug_graph;
+ 
++    ggml_metal_prevec_run prevec;
++
+ private:
+     ggml_cgraph * gf;
+ 
+@@ -133,7 +138,8 @@ ggml_metal_op_t ggml_metal_op_init(
+         int idx_end,
+         bool use_concurrency,
+         bool use_capture,
+-        int debug_graph) {
++        int debug_graph,
++        const ggml_metal_prevec_run * prevec) {
+     ggml_metal_op_t res = new ggml_metal_op(
+         dev,
+         cmd_buf,
+@@ -143,7 +149,8 @@ ggml_metal_op_t ggml_metal_op_init(
+         idx_end,
+         use_concurrency,
+         use_capture,
+-        debug_graph);
++        debug_graph,
++        *prevec);
+ 
+     return res;
+ }
+@@ -2639,7 +2646,7 @@ static int ggml_metal_op_try_fusion(ggml_metal_op_t ctx, int idx, ggml_metal_fus
+     return n;
+ }
+ 
+-static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
++static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx, ggml_metal_buffer_id bid_src0) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+     ggml_metal_library_t lib = ctx->lib;
+@@ -2689,7 +2696,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++    ggml_metal_encoder_set_buffer  (enc, bid_src0,                             1);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
+@@ -2705,9 +2712,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+ }
+ 
+ // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
+-static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+-    ggml_tensor * op = ctx->node(idx);
+-
++static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, const ggml_tensor * op, ggml_metal_buffer_id bid_src0) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+@@ -2752,7 +2757,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++    ggml_metal_encoder_set_buffer  (enc, bid_src0,                             1);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+ 
+@@ -2771,6 +2776,41 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++static ggml_metal_buffer_id ggml_metal_prevec_region_b(ggml_metal_op_t ctx, const ggml_metal_prevec_desc * desc, uint64_t off) {
++    if (desc->ssd_bytes > 0) {
++        GGML_ASSERT(ctx->prevec.ring_desc == desc);
++        return { ctx->prevec.ring_buf, ctx->prevec.ring_off + (size_t) off };
++    }
++    GGML_ASSERT(desc->mtl_b_buf);
++    return { desc->mtl_b_buf, (size_t) off };
++}
++
++static ggml_metal_buffer_id ggml_metal_prevec_region_b(const ggml_metal_prevec_moe_desc * desc, bool is_exact) {
++    GGML_ASSERT(!is_exact || desc->mtl_b_buf);
++    return { is_exact ? desc->mtl_b_buf : desc->mtl_a_buf, 0 };
++}
++
++// the kernels for several columns add in another order than the kernel for one column, and a draft is checked against single tokens
++static bool ggml_metal_op_mul_mat_use_columns(const ggml_tensor * op, uint32_t prevec_mode) {
++    const uint32_t * magic = (const uint32_t *) op->src[0]->extra;
++    return magic && *magic == GGML_METAL_PREVEC_KEPT_MAGIC && prevec_mode == GGML_METAL_PREVEC_MODE_VERIFY &&
++        op->src[1]->ne[1] >= 2 && op->src[1]->ne[1] <= 16 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1;
++}
++
++static int ggml_metal_op_mul_mat_columns(ggml_metal_op_t ctx, const ggml_tensor * op) {
++    ggml_tensor src1 = *op->src[1];
++    ggml_tensor dst  = *op;
++    src1.ne[1] = 1;
++    dst.ne[1]  = 1;
++    dst.src[1] = &src1;
++    for (int64_t i = 0; i < op->ne[1]; ++i) {
++        src1.data = (char *) op->src[1]->data + i*op->src[1]->nb[1];
++        dst.data  = (char *) op->data         + i*op->nb[1];
++        ggml_metal_op_mul_mat_mv(ctx, &dst, ggml_metal_get_buffer_id(op->src[0]));
++    }
++    return 1;
++}
++
+ // apply the weight scale of a MUL_MAT or MUL_MAT_ID built by ggml_mul_mat_ext / ggml_mul_mat_id_ext
+ // the matmul kernels write the unscaled result, so this pass runs after them with a barrier
+ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor * op) {
+@@ -2823,12 +2863,219 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
+     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
+ }
+ 
++static void ggml_metal_prevec_set_weights(ggml_metal_encoder_t enc, const ggml_metal_prevec_desc * desc, ggml_metal_buffer_id bid_lane_b) {
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_buffer_id{ desc->mtl_a_buf, (size_t) desc->base_exp_off }, 1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_buffer_id{ desc->mtl_a_buf, (size_t) desc->a_off },        2);
++    ggml_metal_encoder_set_buffer(enc, bid_lane_b, 3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_buffer_id{ desc->mtl_a_buf, (size_t) desc->side_off },     4);
++}
++
++static ggml_metal_kargs_mul_mv_ext ggml_metal_prevec_mul_mv_ext_args(const ggml_tensor * op) {
++    return {
++        /*.ne00  =*/ (int32_t) op->src[0]->ne[0],
++        /*.ne01  =*/ (int32_t) op->src[0]->ne[1],
++        /*.ne02  =*/ (int32_t) op->src[0]->ne[2],
++        /*.nb00  =*/ (uint64_t) op->src[0]->nb[0],
++        /*.nb01  =*/ (uint64_t) op->src[0]->nb[1],
++        /*.nb02  =*/ (uint64_t) op->src[0]->nb[2],
++        /*.nb03  =*/ (uint64_t) op->src[0]->nb[3],
++        /*.ne10  =*/ (int32_t) op->src[1]->ne[0],
++        /*.ne11  =*/ (int32_t) op->src[1]->ne[1],
++        /*.ne12  =*/ (int32_t) op->src[1]->ne[2],
++        /*.nb10  =*/ (uint64_t) op->src[1]->nb[0],
++        /*.nb11  =*/ (uint64_t) op->src[1]->nb[1],
++        /*.nb12  =*/ (uint64_t) op->src[1]->nb[2],
++        /*.nb13  =*/ (uint64_t) op->src[1]->nb[3],
++        /*.ne0   =*/ (int32_t) op->ne[0],
++        /*.ne1   =*/ (int32_t) op->ne[1],
++        /*.r2    =*/ 1,
++        /*.r3    =*/ 1,
++    };
++}
++
+ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
++    ggml_metal_buffer_id bid_src0 = { nullptr, 0 };
++
++    if (op->src[0]->extra &&
++        ((const struct ggml_metal_prevec_desc *) op->src[0]->extra)->magic == GGML_METAL_PREVEC_MAGIC) {
++        const struct ggml_metal_prevec_desc * desc = (const struct ggml_metal_prevec_desc *) op->src[0]->extra;
++        if (op->src[0]->ne[0] != (int64_t) desc->cols ||
++            op->src[0]->ne[1] != (int64_t) desc->rows ||
++            op->src[0]->ne[2] != 1 || op->src[0]->ne[3] != 1 ||
++            op->src[1]->ne[2] != 1 || op->src[1]->ne[3] != 1 ||
++            op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
++            !ggml_is_contiguous_rows(op->src[1]) || !ggml_is_contiguous_rows(op) ||
++            (op->src[1]->nb[1] % 16) != 0 ||
++            (desc->cols % GGML_PREVEC_COL_ALIGN) != 0) {
++            GGML_ABORT("prevec mul_mat unsupported for tensor '%s': src0=(%lld,%lld,%lld,%lld) desc=(%u,%u) src1=(%lld,%lld,%lld,%lld,type=%s,nb1=%zu,contig=%d) dst=(type=%s,contig=%d)",
++                op->src[0]->name,
++                (long long) op->src[0]->ne[0], (long long) op->src[0]->ne[1],
++                (long long) op->src[0]->ne[2], (long long) op->src[0]->ne[3],
++                desc->cols, desc->rows,
++                (long long) op->src[1]->ne[0], (long long) op->src[1]->ne[1],
++                (long long) op->src[1]->ne[2], (long long) op->src[1]->ne[3],
++                ggml_type_name(op->src[1]->type), op->src[1]->nb[1], (int) ggml_is_contiguous_rows(op->src[1]),
++                ggml_type_name(op->type), (int) ggml_is_contiguous_rows(op));
++        }
++        const uint32_t mode  = desc->core_only ? GGML_METAL_PREVEC_MODE_DRAFT : ctx->prevec.mode;
++        const bool is_exact  = mode != GGML_METAL_PREVEC_MODE_DRAFT;
++        // a wider batch is long enough for the matrix kernels
++        const bool is_verify = mode == GGML_METAL_PREVEC_MODE_VERIFY && op->src[1]->ne[1] <= 16;
++        // drafting does not read Region B, so bind memory that always exists
++        const ggml_metal_buffer_id bid_lane_b = is_exact ?
++            ggml_metal_prevec_region_b(ctx, desc, desc->b_off) :
++            ggml_metal_buffer_id{ desc->mtl_a_buf,  0 };
++
++        const ggml_metal_device_props * props_prevec = ggml_metal_device_get_props(ctx->dev);
++        const int64_t n_col = op->src[1]->ne[1];
++        if (is_exact && n_col > 16 && op->src[0]->type == GGML_TYPE_BF16 && ggml_prec_get_src(op, 1) != GGML_PREC_F32) {
++            ggml_metal_kargs_mul_mm args = {
++                /*.ne00 =*/ (int32_t) desc->cols,
++                /*.ne02 =*/ 1,
++                /*.nb01 =*/ 0,
++                /*.nb02 =*/ 0,
++                /*.nb03 =*/ 0,
++                /*.ne12 =*/ 1,
++                /*.nb10 =*/ (uint64_t) op->src[1]->nb[0],
++                /*.nb11 =*/ (uint64_t) op->src[1]->nb[1],
++                /*.nb12 =*/ (uint64_t) op->src[1]->nb[2],
++                /*.nb13 =*/ (uint64_t) op->src[1]->nb[3],
++                /*.ne0  =*/ (int32_t) op->ne[0],
++                /*.ne1  =*/ (int32_t) op->ne[1],
++                /*.r2   =*/ 1,
++                /*.r3   =*/ 1,
++            };
++
++            auto pipeline = ggml_metal_library_get_pipeline_prevec_mul_mm(lib, desc->split, n_col);
++
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++            ggml_metal_prevec_set_weights(enc, desc, bid_lane_b);
++            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 5);
++            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),         6);
++            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++            ggml_metal_encoder_dispatch_threadgroups(enc, ((int) n_col + pipeline.nr1 - 1) / pipeline.nr1, ((int) desc->rows + pipeline.nr0 - 1) / pipeline.nr0, 1, 32, pipeline.nsg, 1);
++            return 1;
++        }
++
++        if (is_exact && !is_verify && props_prevec->has_simdgroup_mm && op->src[0]->type == GGML_TYPE_BF16 && ggml_metal_op_mul_mat_use_mma(op)) {
++            const int  n_fuse   = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
++            const bool fuse_add = n_fuse > 1;
++
++            const ggml_tensor * dst = op;
++            const ggml_tensor * res = dst;
++            if (fuse_add) {
++                dst = ctx->node(idx + n_fuse - 1);
++                res = dst->src[0] == op ? dst->src[1] : dst->src[0];
++            }
++
++            auto pipeline = ggml_metal_library_get_pipeline_prevec_mul_mv_mma_auto(lib, desc->split, op, fuse_add);
++
++            ggml_metal_kargs_mul_mv_ext args = ggml_metal_prevec_mul_mv_ext_args(op);
++
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_prevec_set_weights  (enc, desc, bid_lane_b);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 5);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        6);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        7);
++
++            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++            ggml_metal_encoder_dispatch_threadgroups(enc, ((int) desc->rows + pipeline.nr0 - 1) / pipeline.nr0, ((int) n_col + pipeline.nr1 - 1) / pipeline.nr1, 1, 32, pipeline.nsg, 1);
++            return n_fuse;
++        }
++
++        if (is_exact && !is_verify && (n_col == 2 || n_col == 3) && (desc->cols % 128 == 0) && op->src[0]->type == GGML_TYPE_BF16) {
++            const int     nsg   = 2;
++            const int16_t nxpsg = (desc->cols % 256 == 0 && n_col < 3) ? 16 : 8;
++            const int16_t nypsg = 32 / nxpsg;
++            const int16_t r0ptg = nypsg * nsg;
++            const int16_t r1ptg = (int16_t) n_col;
++
++            auto pipeline = ggml_metal_library_get_pipeline_prevec_mul_mv_ext(lib, desc->split, nsg, nxpsg, r1ptg);
++
++            ggml_metal_kargs_mul_mv_ext args = ggml_metal_prevec_mul_mv_ext_args(op);
++
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_prevec_set_weights  (enc, desc, bid_lane_b);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 5);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         6);
++            ggml_metal_encoder_dispatch_threadgroups(enc, ((int) desc->rows + r0ptg - 1) / r0ptg, 1, 1, 32, nsg, 1);
++            return 1;
++        }
++
++        // the BF16 kernels add in a different order for each batch size, so run the same kernels on the expanded weights
++        const bool use_expand = !is_verify && n_col > (is_exact ? 3 : 8);
++        if (use_expand && props_prevec->has_simdgroup_mm && op->src[0]->type == GGML_TYPE_BF16) {
++            const size_t scratch_bytes = (size_t) desc->rows * (size_t) desc->cols * sizeof(uint16_t);
++            void * scratch_buf = ggml_metal_prevec_get_scratch_buf(desc->ctx_owner, scratch_bytes);
++            if (scratch_buf) {
++                ggml_metal_kargs_prevec_dequant dargs = {
++                    /*.rows =*/ desc->rows,
++                    /*.cols =*/ desc->cols,
++                };
++                const uint32_t total_groups = desc->rows * (desc->cols >> 4);
++                const int n_tg_dq = (int) ((total_groups + 255u) / 256u);
++
++                ggml_metal_encoder_memory_barrier(enc);
++
++                auto p_dq = ggml_metal_library_get_pipeline_prevec_dequant(lib, desc->split, is_exact);
++                ggml_metal_encoder_set_pipeline(enc, p_dq);
++                ggml_metal_encoder_set_bytes(enc, &dargs, sizeof(dargs), 0);
++                ggml_metal_prevec_set_weights(enc, desc, bid_lane_b);
++                ggml_metal_encoder_set_buffer(enc, ggml_metal_buffer_id{ scratch_buf, 0 }, 5);
++                ggml_metal_encoder_dispatch_threadgroups(enc, n_tg_dq, 1, 1, 256, 1, 1);
++
++                ggml_metal_encoder_memory_barrier(enc);
++
++                bid_src0 = ggml_metal_buffer_id{ scratch_buf, 0 };
++            }
++        }
++
++        if (!bid_src0.metal) {
++            // an exact kernel takes up to 8 columns: split 9 evenly, because 8 + 1 reads all the weights for one column
++            const int64_t n_pass = is_exact ? (n_col + 7) / 8 : 1;
++            for (int64_t p = 0; p < n_pass; ++p) {
++                const int64_t i = n_col*p/n_pass;
++                const int     n = is_exact ? (int) (n_col*(p + 1)/n_pass - i) : 1;
++                ggml_metal_kargs_prevec args = {
++                    /*.rows =*/ desc->rows,
++                    /*.cols =*/ desc->cols,
++                    /*.nb11 =*/ (uint64_t) op->src[1]->nb[1],
++                    /*.nb1  =*/ (uint64_t) op->nb[1],
++                };
++                ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
++                ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
++                bid_src1.offs += i*args.nb11;
++                bid_dst.offs  += i*args.nb1;
++
++                auto pipeline = ggml_metal_library_get_pipeline_prevec_lane(lib, desc->split, is_exact, n);
++                ggml_metal_encoder_set_pipeline(enc, pipeline);
++                ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++                ggml_metal_prevec_set_weights(enc, desc, bid_lane_b);
++                ggml_metal_encoder_set_buffer(enc, bid_src1, 5);
++                ggml_metal_encoder_set_buffer(enc, bid_dst,  6);
++                ggml_metal_encoder_set_threadgroup_memory_size(enc, 256 * n, 0);
++                ggml_metal_encoder_dispatch_threadgroups(enc, (int) (desc->rows + 1) / 2, is_exact ? 1 : (int) n_col, 1, 32, std::min(4, (int) (desc->cols + 511) / 512), 1);
++            }
++            return 1;
++        }
++    }
++
++    if (ggml_metal_op_mul_mat_use_columns(op, ctx->prevec.mode)) {
++        return ggml_metal_op_mul_mat_columns(ctx, op);
++    }
++
++    if (!bid_src0.metal) {
++        bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
++    }
++
+     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+ 
+     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
+@@ -2836,7 +3083,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+     }
+ 
+     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+-        return ggml_metal_op_mul_mat_mma(ctx, idx);
++        return ggml_metal_op_mul_mat_mma(ctx, idx, bid_src0);
+     }
+ 
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+@@ -2951,7 +3198,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+ 
+         ggml_metal_encoder_set_pipeline(enc, pipeline);
+         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++        ggml_metal_encoder_set_buffer  (enc, bid_src0,                             1);
+         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+ 
+@@ -2989,7 +3236,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+ 
+         ggml_metal_encoder_set_pipeline(enc, pipeline);
+         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++        ggml_metal_encoder_set_buffer  (enc, bid_src0,                             1);
+         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+ 
+@@ -3003,7 +3250,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+ 
+         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
+     } else {
+-        return ggml_metal_op_mul_mat_mv(ctx, idx);
++        return ggml_metal_op_mul_mat_mv(ctx, op, bid_src0);
+     }
+ 
+     return 1;
+@@ -3082,15 +3329,106 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+     GGML_ASSERT(ne03 == 1);
+     GGML_ASSERT(ne13 == 1);
+ 
+-    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
++    const struct ggml_metal_prevec_moe_desc * prevec_moe_desc = nullptr;
++    if (op->src[0]->extra &&
++        ((const struct ggml_metal_prevec_moe_desc *) op->src[0]->extra)->magic == GGML_METAL_PREVEC_MOE_MAGIC) {
++        prevec_moe_desc = (const struct ggml_metal_prevec_moe_desc *) op->src[0]->extra;
++    }
++
++    ggml_metal_buffer_id bid_src0 = prevec_moe_desc ? ggml_metal_buffer_id{ nullptr, 0 } : ggml_metal_get_buffer_id(op->src[0]);
+     ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
+     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
+     ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+ 
++    const bool use_mm = ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm);
++    bool is_prevec_moe_prefill = false;
++    bool use_prevec_moe_direct_mm = false;
++    uint64_t mm_nb01 = nb01;
++    uint64_t mm_nb02 = nb02;
++    uint64_t mm_nb03 = nb03;
++
++    if (prevec_moe_desc) {
++        if (op->src[0]->ne[0] != (int64_t) prevec_moe_desc->cols ||
++            op->src[0]->ne[1] != (int64_t) prevec_moe_desc->rows ||
++            op->src[0]->ne[2] != (int64_t) prevec_moe_desc->n_expert ||
++            op->src[0]->ne[3] != 1 ||
++            op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
++            !ggml_is_contiguous_rows(op->src[1]) || !ggml_is_contiguous_rows(op) ||
++            (nb11 % 16) != 0 || (nb12 % 16) != 0 ||
++            (prevec_moe_desc->cols % GGML_PREVEC_COL_ALIGN) != 0) {
++            GGML_ABORT("prevec mul_mat_id unsupported for tensor '%s': src0=(%lld,%lld,%lld,%lld,type=%s) desc=(%u,%u,%u) src1=(type=%s,nb11=%llu,nb12=%llu,contig=%d) dst=(type=%s,contig=%d) use_mm=%d",
++                op->src[0]->name,
++                (long long) op->src[0]->ne[0], (long long) op->src[0]->ne[1],
++                (long long) op->src[0]->ne[2], (long long) op->src[0]->ne[3],
++                ggml_type_name(op->src[0]->type),
++                prevec_moe_desc->cols, prevec_moe_desc->rows, prevec_moe_desc->n_expert,
++                ggml_type_name(op->src[1]->type), (unsigned long long) nb11, (unsigned long long) nb12, (int) ggml_is_contiguous_rows(op->src[1]),
++                ggml_type_name(op->type), (int) ggml_is_contiguous_rows(op), (int) use_mm);
++        }
++        const bool is_exact = !prevec_moe_desc->core_only && ctx->prevec.mode != GGML_METAL_PREVEC_MODE_DRAFT;
++        if (use_mm && is_exact && op->src[0]->type == GGML_TYPE_BF16) {
++            use_prevec_moe_direct_mm = true;
++        } else if (use_mm && op->src[0]->type == GGML_TYPE_BF16) {
++            const size_t scratch_bytes = (size_t) prevec_moe_desc->n_expert * (size_t) prevec_moe_desc->rows * (size_t) prevec_moe_desc->cols * sizeof(uint16_t);
++            void * scratch_buf = ggml_metal_prevec_get_scratch_buf(prevec_moe_desc->ctx_owner, scratch_bytes);
++            GGML_ASSERT(scratch_buf != nullptr);
++
++            ggml_metal_kargs_prevec_dequant dargs = {
++                /*.rows =*/ prevec_moe_desc->rows,
++                /*.cols =*/ prevec_moe_desc->cols,
++            };
++            const uint32_t total_groups = prevec_moe_desc->rows * (prevec_moe_desc->cols >> 4);
++            const int n_tg_dq = (int) ((total_groups + 255u) / 256u);
++
++            ggml_metal_encoder_memory_barrier(enc);
++
++            auto p_dq = ggml_metal_library_get_pipeline_prevec_dequant_draft_moe(lib, prevec_moe_desc->split);
++            ggml_metal_encoder_set_pipeline(enc, p_dq);
++            ggml_metal_encoder_set_bytes   (enc, &dargs, sizeof(dargs), 0);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_buffer_id{ prevec_moe_desc->mtl_a_buf, 0 }, 1);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_buffer_id{ prevec_moe_desc->mtl_entries_buf, 0 }, 2);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_buffer_id{ scratch_buf, 0 }, 3);
++            ggml_metal_encoder_dispatch_threadgroups(enc, n_tg_dq, (int) prevec_moe_desc->n_expert, 1, 256, 1, 1);
++
++            ggml_metal_encoder_memory_barrier(enc);
++
++            bid_src0 = ggml_metal_buffer_id{ scratch_buf, 0 };
++            mm_nb01 = (uint64_t) prevec_moe_desc->cols * sizeof(uint16_t);
++            mm_nb02 = mm_nb01 * (uint64_t) prevec_moe_desc->rows;
++            mm_nb03 = mm_nb02 * (uint64_t) prevec_moe_desc->n_expert;
++            is_prevec_moe_prefill = true;
++        } else {
++            ggml_metal_kargs_prevec_moe args = {
++                /*.rows     =*/ prevec_moe_desc->rows,
++                /*.cols     =*/ prevec_moe_desc->cols,
++                /*.n_expert =*/ prevec_moe_desc->n_expert,
++                /*.nei0     =*/ (uint32_t) ne20,
++                /*.ne11     =*/ (uint32_t) ne11,
++                /*.nbi1     =*/ nb21,
++                /*.nb11     =*/ nb11,
++                /*.nb12     =*/ nb12,
++                /*.nb1      =*/ nb1,
++                /*.nb2      =*/ nb2,
++            };
++            auto pipeline = ggml_metal_library_get_pipeline_prevec_moe(lib, prevec_moe_desc->split, is_exact);
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_buffer_id{ prevec_moe_desc->mtl_a_buf, 0 }, 1);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_prevec_region_b(prevec_moe_desc, is_exact), 2);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_buffer_id{ prevec_moe_desc->mtl_entries_buf, 0 }, 3);
++            ggml_metal_encoder_set_buffer  (enc, bid_src1, 4);
++            ggml_metal_encoder_set_buffer  (enc, bid_src2, 5);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst,  6);
++            ggml_metal_encoder_set_threadgroup_memory_size(enc, 256, 0);
++            ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((prevec_moe_desc->rows + 1u) / 2u), 1, (int) (ne20 * ne21), 32, std::min(4, (int) ((prevec_moe_desc->cols + 511u) / 512u)), 1);
++            return 1;
++        }
++    }
++
+     const uint32_t r2 = 1;
+     const uint32_t r3 = 1;
+ 
+-    if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
++    if (use_mm) {
+         // some Metal matrix data types require aligned pointers
+         // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
+         //switch (op->src[0]->type) {
+@@ -3160,14 +3498,12 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_op_concurrency_reset(ctx);
+ 
+         {
+-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
+-
+             ggml_metal_kargs_mul_mm_id args = {
+                 /*.ne00  =*/ ne00,
+                 /*.ne02  =*/ ne02,
+-                /*.nb01  =*/ nb01,
+-                /*.nb02  =*/ nb02,
+-                /*.nb03  =*/ nb03,
++                /*.nb01  =*/ mm_nb01,
++                /*.nb02  =*/ mm_nb02,
++                /*.nb03  =*/ mm_nb03,
+                 /*.ne11  =*/ ne11, // n_expert_used (bcast)
+                 /*.nb10  =*/ nb10,
+                 /*.nb11  =*/ nb11,
+@@ -3180,13 +3516,28 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+                 /*.r3    =*/ r3,
+             };
+ 
+-            ggml_metal_encoder_set_pipeline(enc, pipeline);
+-            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+-            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+-            ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+-            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  3);
+-            ggml_metal_encoder_set_buffer  (enc, bid_ids,  4);
+-            ggml_metal_encoder_set_buffer  (enc, bid_dst,  5);
++            ggml_metal_pipeline_with_params pipeline;
++            if (use_prevec_moe_direct_mm) {
++                pipeline = ggml_metal_library_get_pipeline_prevec_mul_mm_id(lib, prevec_moe_desc->split);
++                ggml_metal_encoder_set_pipeline(enc, pipeline);
++                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++                ggml_metal_encoder_set_buffer  (enc, ggml_metal_buffer_id{ prevec_moe_desc->mtl_a_buf,     0 }, 1);
++                ggml_metal_encoder_set_buffer  (enc, ggml_metal_prevec_region_b(prevec_moe_desc, true), 2);
++                ggml_metal_encoder_set_buffer  (enc, ggml_metal_buffer_id{ prevec_moe_desc->mtl_entries_buf, 0 }, 3);
++                ggml_metal_encoder_set_buffer  (enc, bid_src1, 4);
++                ggml_metal_encoder_set_buffer  (enc, bid_tpe,  5);
++                ggml_metal_encoder_set_buffer  (enc, bid_ids,  6);
++                ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
++            } else {
++                pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
++                ggml_metal_encoder_set_pipeline(enc, pipeline);
++                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++                ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++                ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
++                ggml_metal_encoder_set_buffer  (enc, bid_tpe,  3);
++                ggml_metal_encoder_set_buffer  (enc, bid_ids,  4);
++                ggml_metal_encoder_set_buffer  (enc, bid_dst,  5);
++            }
+ 
+             const size_t smem = pipeline.smem;
+ 
+@@ -3198,6 +3549,9 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+ 
+             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+         }
++        if (is_prevec_moe_prefill) {
++            ggml_metal_encoder_memory_barrier(enc);
++        }
+     } else {
+         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 2330bff..fd44361 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -9,6 +9,7 @@ extern "C" {
+ typedef struct ggml_metal_op * ggml_metal_op_t;
+ 
+ struct ggml_metal_fusion; // forward decl (ggml-metal-device.h)
++struct ggml_metal_prevec_run;
+ 
+ ggml_metal_op_t ggml_metal_op_init(
+         ggml_metal_device_t dev,
+@@ -19,7 +20,8 @@ ggml_metal_op_t ggml_metal_op_init(
+         int  idx_end,
+         bool use_concurrency,
+         bool use_capture,
+-        int  debug_graph);
++        int  debug_graph,
++        const struct ggml_metal_prevec_run * prevec);
+ 
+ void ggml_metal_op_free(ggml_metal_op_t ctx);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index bcd70c7..bed63a5 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -721,6 +721,20 @@ void ggml_backend_metal_set_abort_callback(ggml_backend_t backend, ggml_abort_ca
+     ggml_metal_set_abort_callback(ctx, abort_callback, user_data);
+ }
+ 
++static void * ggml_backend_metal_prevec_load(ggml_backend_dev_t dev, const char * path, bool core_only, size_t kept_bytes) {
++    return ggml_metal_prevec_load((ggml_metal_device_t)dev->context, path, core_only, kept_bytes);
++}
++
++static size_t ggml_backend_metal_prevec_estimate(ggml_backend_dev_t dev, const char * path, bool core_only, size_t kept_bytes) {
++    return ggml_metal_prevec_estimate((ggml_metal_device_t)dev->context, path, core_only, kept_bytes);
++}
++
++static void ggml_backend_metal_prevec_set_mode(ggml_backend_t backend, int mode) {
++    GGML_ASSERT(ggml_backend_is_metal(backend));
++
++    ggml_metal_set_prevec_mode((ggml_metal_t)backend->context, (uint32_t)mode);
++}
++
+ bool ggml_backend_metal_supports_family(ggml_backend_t backend, int family) {
+     GGML_ASSERT(ggml_backend_is_metal(backend));
+ 
+@@ -1056,6 +1070,30 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
+         return (void *)ggml_backend_metal_fusion_set_enabled;
+     }
++    if (strcmp(name, "ggml_backend_metal_prevec_load") == 0) {
++        return (void *)ggml_backend_metal_prevec_load;
++    }
++    if (strcmp(name, "ggml_backend_metal_prevec_estimate") == 0) {
++        return (void *)ggml_backend_metal_prevec_estimate;
++    }
++    if (strcmp(name, "ggml_metal_prevec_size") == 0) {
++        return (void *)ggml_metal_prevec_size;
++    }
++    if (strcmp(name, "ggml_metal_prevec_entries") == 0) {
++        return (void *)ggml_metal_prevec_entries;
++    }
++    if (strcmp(name, "ggml_metal_prevec_attach_tensor") == 0) {
++        return (void *)ggml_metal_prevec_attach_tensor;
++    }
++    if (strcmp(name, "ggml_metal_prevec_attach_kept") == 0) {
++        return (void *)ggml_metal_prevec_attach_kept;
++    }
++    if (strcmp(name, "ggml_backend_metal_prevec_set_mode") == 0) {
++        return (void *)ggml_backend_metal_prevec_set_mode;
++    }
++    if (strcmp(name, "ggml_metal_prevec_free") == 0) {
++        return (void *)ggml_metal_prevec_free;
++    }
+ 
+     return NULL;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/prevec.metal b/ggml/src/ggml-metal/kernels/prevec.metal
+new file mode 100644
+index 0000000..5dc5317
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/prevec.metal
+@@ -0,0 +1,737 @@
++#include "common.h"
++
++/* 16 weights in a lane, see prevec_lane.h. The sums below are bit-identical with kernel_mul_mv_bf16_f32_4. */
++#pragma METAL fp math_mode(safe)
++
++// works on two weights in a uint: the row exponent is at least 1, so no sum reaches the next weight
++inline void prevec_lane_bits(uint4 a, ushort4 b, uint bexp, uint half_b, thread ushort4 * o) {
++    const uint base = ((bexp << 7) - half_b) * 0x10001u;
++    #pragma unroll
++    for (uint i = 0u; i < 4u; i++) {
++        const uint n = b[i];
++        const uint l = n | (n << 8);
++        const ushort2 even = as_type<ushort2>(((((a[i] & 0x007F007Fu) << 4) | (l        & 0x000F000Fu)) + base) | ((a[i] & 0x00800080u) << 8));
++        const ushort2 odd  = as_type<ushort2>(((((a[i] & 0x7F007F00u) >> 4) | ((l >> 4) & 0x000F000Fu)) + base) |  (a[i] & 0x80008000u));
++        o[i] = ushort4(even.x, odd.x, even.y, odd.y);
++    }
++}
++
++struct prevec_84 {
++    typedef uint4   a_t;
++    typedef ushort4 b_t;
++    static uint4   load_a(device const a_t * A) { return *A; }
++    static ushort4 load_b(device const b_t * B) { return *B; }
++    static ushort4 middle_b()             { return ushort4(0x8888); }
++    static bool    in_side_table(uint4 a) { return a.w == 0u; }
++    static void bits(uint4 a, ushort4 b, uint bexp, thread ushort4 * o) { prevec_lane_bits(a, b, bexp, 8u, o); }
++};
++
++// moved to the places of 8+4: the upper 8 bits of a cell in a byte, the lower 4 in a nibble
++struct prevec_66 {
++    typedef packed_uint3 a_t;
++    typedef packed_uint3 b_t;
++    static uint3 load_a(device const a_t * A) { return uint3(*A); }
++    static uint3 load_b(device const b_t * B) { return uint3(*B); }
++    static uint3 middle_b()            { return uint3(0u, 0u, 0xAAAAAAAAu); }
++    static bool  in_side_table(uint3 a) { return a.z == 0u; }
++    static void  bits(uint3 a, uint3 b, uint bexp, thread ushort4 * o) {
++        const uint3 low = a & 0x03030303u;
++        const uint4 top = uint4(a & 0xFCFCFCFCu, (low.x << 6) | (low.y << 4) | (low.z << 2));
++        prevec_lane_bits(top | ((uint4(b.z) >> uint4(0u, 2u, 4u, 6u)) & 0x03030303u), as_type<ushort4>(b.xy), bexp, 32u, o);
++    }
++};
++
++template<typename S>
++inline void prevec_lane_weights(device const typename S::a_t * A, device const typename S::b_t * B, device const ushort4 * side, uint bexp, bool draft, thread ushort4 * o) {
++    const auto a = S::load_a(A);
++    S::bits(a, draft ? S::middle_b() : S::load_b(B), bexp, o);
++    if (S::in_side_table(a)) {
++        device const ushort4 * s = side + (size_t) a.x * 4u;
++        #pragma unroll
++        for (uint i = 0u; i < 4u; i++) { o[i] = s[i]; }
++    }
++}
++
++template<typename S, int NB>
++inline void prevec_lane_rows(
++        device const uchar   * row_bexp,
++        device const typename S::a_t * A,
++        device const typename S::b_t * B,
++        device const ushort4 * side,
++        device const float4  * x4,
++        uint                   x4_stride,
++        device       float   * y,
++        uint                   y_stride,
++        bool                   draft,
++        threadgroup  float   * shmem,
++        uint rows, uint cols, uint r0, ushort tiisg, ushort sgitg) {
++    const uint nl  = cols >> 4;
++    const uint nsg = min(4u, (cols + 127u) / 128u);
++    const uint rA  = min(r0, rows - 1u);
++    const uint rB  = min(r0 + 1u, rows - 1u);
++    const uint nc  = (uint) NB;
++    float sumf[NB][2];
++    #pragma unroll
++    for (int c = 0; c < NB; c++) { sumf[c][0] = 0.0f; sumf[c][1] = 0.0f; }
++
++    if (nl == 48u && sgitg == 1) {
++        // 768 columns: half a simdgroup is left, so rows A and B share it (simd_sum is the same for either half)
++        const uint l = 32u + (tiisg & 15u);
++        const uint r = tiisg < 16 ? rA : rB;
++        ushort4 w[4];
++        prevec_lane_weights<S>(A + (size_t) r * nl + l, B + (size_t) r * nl + l, side, row_bexp[r], draft, w);
++        for (uint c = 0u; c < nc; c++) {
++            float acc = 0.0f;
++            #pragma unroll
++            for (uint i = 0u; i < 4u; i++) { acc += dot(float4(as_type<bfloat4>(w[i])), x4[c * x4_stride + l * 4u + i]); }
++            sumf[c][0] = tiisg < 16 ? acc : 0.0f;
++            sumf[c][1] = tiisg < 16 ? 0.0f : acc;
++        }
++    } else {
++        for (uint l = sgitg * 32u + tiisg; l < nl; l += nsg * 32u) {
++            #pragma unroll
++            for (uint j = 0u; j < 2u; j++) {
++                const uint r = j == 0u ? rA : rB;
++                ushort4 w[4];
++                prevec_lane_weights<S>(A +(size_t) r * nl + l, B + (size_t) r * nl + l, side, row_bexp[r], draft, w);
++                for (uint c = 0u; c < nc; c++) {
++                    #pragma unroll
++                    for (uint i = 0u; i < 4u; i++) { sumf[c][j] += dot(float4(as_type<bfloat4>(w[i])), x4[c * x4_stride + l * 4u + i]); }
++                }
++            }
++        }
++    }
++    for (uint c = 0u; c < nc; c++) {
++        threadgroup float * sh = shmem + c * 64u;
++        #pragma unroll
++        for (uint j = 0u; j < 2u; j++) {
++            if (sgitg == 0) { sh[j * 32u + tiisg] = 0.0f; }
++            sumf[c][j] = simd_sum(sumf[c][j]);
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint c = 0u; c < nc; c++) {
++        #pragma unroll
++        for (uint j = 0u; j < 2u; j++) { if (tiisg == 0) { shmem[c * 64u + j * 32u + sgitg] = sumf[c][j]; } }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint c = 0u; c < nc; c++) {
++        for (uint j = 0u; j < 2u && r0 + j < rows; j++) {
++            const float tot = simd_sum(shmem[c * 64u + j * 32u + tiisg]);
++            if (tiisg == 0 && sgitg == 0) { y[c * y_stride + r0 + j] = tot; }
++        }
++    }
++}
++
++#define PREVEC_LANE_GEMV(NAME, S, DRAFT, NB)                                                                           \
++kernel void NAME(                                                                                                      \
++        constant ggml_metal_kargs_prevec & args,                                                                       \
++        device const uchar   * row_bexp,                                                                               \
++        device const S::a_t  * A,                                                                                      \
++        device const S::b_t  * B,                                                                                      \
++        device const ushort4 * side,                                                                                   \
++        device const char    * src1,                                                                                   \
++        device       char    * dst,                                                                                    \
++        threadgroup  float   * shmem [[threadgroup(0)]],                                                               \
++        uint2  tgpig [[threadgroup_position_in_grid]],                                                                 \
++        ushort sgitg [[simdgroup_index_in_threadgroup]],                                                               \
++        ushort tiisg [[thread_index_in_simdgroup]]) {                                                                  \
++    if (NB == 1) {                                                                                                     \
++        prevec_lane_rows<S, NB>(row_bexp, A, B, side, (device const float4 *) (src1 + (size_t) tgpig.y * args.nb11), 0, \
++                                (device float *) (dst + (size_t) tgpig.y * args.nb1), 0, DRAFT, shmem,                 \
++                                args.rows, args.cols, tgpig.x * 2u, tiisg, sgitg);                                     \
++    } else {                                                                                                           \
++        prevec_lane_rows<S, NB>(row_bexp, A, B, side, (device const float4 *) src1, (uint) (args.nb11 >> 4),           \
++                                (device float *) dst, (uint) (args.nb1 >> 2), DRAFT, shmem,                            \
++                                args.rows, args.cols, tgpig.x * 2u, tiisg, sgitg);                                     \
++    }                                                                                                                  \
++}
++
++#define PREVEC_LANE_GEMVS(SPLIT)                                                       \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_exact_##SPLIT,          prevec_##SPLIT, false, 1) \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_exact_##SPLIT##_batch2, prevec_##SPLIT, false, 2) \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_exact_##SPLIT##_batch3, prevec_##SPLIT, false, 3) \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_exact_##SPLIT##_batch4, prevec_##SPLIT, false, 4) \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_exact_##SPLIT##_batch5, prevec_##SPLIT, false, 5) \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_exact_##SPLIT##_batch6, prevec_##SPLIT, false, 6) \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_exact_##SPLIT##_batch7, prevec_##SPLIT, false, 7) \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_exact_##SPLIT##_batch8, prevec_##SPLIT, false, 8) \
++PREVEC_LANE_GEMV(kernel_prevec_gemv_draft_##SPLIT,          prevec_##SPLIT, true,  1)
++
++PREVEC_LANE_GEMVS(84)
++PREVEC_LANE_GEMVS(66)
++
++#define PREVEC_LANE_MOE(NAME, S, DRAFT)                                                                                \
++kernel void NAME(                                                                                                      \
++        constant ggml_metal_kargs_prevec_moe & args             [[buffer(0)]],                                         \
++        device const uchar                  * region_a         [[buffer(1)]],                                          \
++        device const uchar                  * region_b         [[buffer(2)]],                                          \
++        device const ggml_metal_prevec_expert_entry * entries   [[buffer(3)]],                                         \
++        device const char                   * src1             [[buffer(4)]],                                          \
++        device const char                   * ids              [[buffer(5)]],                                          \
++        device       char                   * dst              [[buffer(6)]],                                          \
++        threadgroup  float                  * shmem            [[threadgroup(0)]],                                     \
++        uint3  tgpig [[threadgroup_position_in_grid]],                                                                 \
++        ushort sgitg [[simdgroup_index_in_threadgroup]],                                                               \
++        ushort tiisg [[thread_index_in_simdgroup]]) {                                                                  \
++    const uint iid1 = tgpig.z / args.nei0;                                                                             \
++    const uint idx  = tgpig.z % args.nei0;                                                                             \
++    const int32_t i02 = ((device const int32_t *) (ids + (size_t) iid1 * args.nbi1))[idx];                             \
++    device float * y = (device float *) (dst + (size_t) idx * args.nb1 + (size_t) iid1 * args.nb2);                    \
++    const uint r0 = tgpig.x * 2u;                                                                                      \
++    if (i02 < 0 || (uint) i02 >= args.n_expert) {                                                                      \
++        if (sgitg == 0 && tiisg < 2 && r0 + tiisg < args.rows) { y[r0 + tiisg] = 0.0f; }                               \
++        return;                                                                                                        \
++    }                                                                                                                  \
++    const ggml_metal_prevec_expert_entry ent = entries[(uint) i02];                                                    \
++    prevec_lane_rows<S, 1>(region_a + (size_t) ent.base_exp_off,                                                       \
++                           (device const S::a_t  *) (region_a + (size_t) ent.a_off),                                   \
++                           (device const S::b_t  *) (region_b + (size_t) ent.b_off),                                   \
++                           (device const ushort4 *) (region_a + (size_t) ent.side_off),                                \
++                           (device const float4  *) (src1 + (size_t) (idx % args.ne11) * args.nb11 + (size_t) iid1 * args.nb12), 0, \
++                           y, 0, DRAFT, shmem, args.rows, args.cols, r0, tiisg, sgitg);                                \
++}
++
++#define PREVEC_LANE_MOES(SPLIT)                                                \
++PREVEC_LANE_MOE(kernel_prevec_mul_mv_id_exact_##SPLIT, prevec_##SPLIT, false) \
++PREVEC_LANE_MOE(kernel_prevec_mul_mv_id_draft_##SPLIT, prevec_##SPLIT, true)
++
++PREVEC_LANE_MOES(84)
++PREVEC_LANE_MOES(66)
++
++#define PREVEC_LANE_DEQUANT(NAME, S, DRAFT)                                                                            \
++kernel void NAME(                                                                                                      \
++        constant ggml_metal_kargs_prevec_dequant & args [[buffer(0)]],                                                 \
++        device const uchar   * row_bexp [[buffer(1)]],                                                                 \
++        device const S::a_t  * A        [[buffer(2)]],                                                                 \
++        device const S::b_t  * B        [[buffer(3)]],                                                                 \
++        device const ushort4 * side     [[buffer(4)]],                                                                 \
++        device       ushort4 * dst      [[buffer(5)]],                                                                 \
++        uint gid [[thread_position_in_grid]]) {                                                                        \
++    const uint nl = args.cols >> 4;                                                                                    \
++    if (gid >= args.rows * nl) { return; }                                                                             \
++    ushort4 w[4];                                                                                                      \
++    prevec_lane_weights<S>(A + gid, B + gid, side, row_bexp[gid / nl], DRAFT, w);                                      \
++    _Pragma("unroll") for (uint i = 0u; i < 4u; i++) { dst[(size_t) gid * 4u + i] = w[i]; }                            \
++}
++
++#define PREVEC_LANE_DEQUANTS(SPLIT)                                                \
++PREVEC_LANE_DEQUANT(kernel_prevec_dequant_exact_##SPLIT, prevec_##SPLIT, false) \
++PREVEC_LANE_DEQUANT(kernel_prevec_dequant_draft_##SPLIT, prevec_##SPLIT, true)
++
++PREVEC_LANE_DEQUANTS(84)
++PREVEC_LANE_DEQUANTS(66)
++
++template<typename S>
++kernel void kernel_prevec_dequant_draft_moe(
++        constant ggml_metal_kargs_prevec_dequant & args [[buffer(0)]],
++        device const uchar   * region_a [[buffer(1)]],
++        device const ggml_metal_prevec_expert_entry * entries [[buffer(2)]],
++        device       ushort4 * dst      [[buffer(3)]],
++        uint2 gid [[thread_position_in_grid]]) {
++    const uint nl = args.cols >> 4;
++    if (gid.x >= args.rows * nl) { return; }
++    const ggml_metal_prevec_expert_entry ent = entries[gid.y];
++    device const typename S::a_t * A = (device const typename S::a_t *) (region_a + (size_t) ent.a_off) + gid.x;
++    ushort4 w[4];
++    prevec_lane_weights<S>(A, nullptr, (device const ushort4 *) (region_a + (size_t) ent.side_off),
++                           (region_a + (size_t) ent.base_exp_off)[gid.x / nl], true, w);
++    #pragma unroll
++    for (uint i = 0u; i < 4u; i++) { dst[((size_t) gid.y * args.rows * nl + gid.x) * 4u + i] = w[i]; }
++}
++
++#define PREVEC_LANE_DEQUANT_MOE(SPLIT) \
++template [[host_name("kernel_prevec_dequant_draft_" #SPLIT "_moe")]] \
++kernel decltype(kernel_prevec_dequant_draft_moe<prevec_##SPLIT>) kernel_prevec_dequant_draft_moe<prevec_##SPLIT>;
++
++PREVEC_LANE_DEQUANT_MOE(84)
++PREVEC_LANE_DEQUANT_MOE(66)
++
++#ifdef GGML_METAL_HAS_TENSOR
++
++template<typename S, int NRA_VAL>
++kernel void kernel_prevec_mul_mm_exact(
++        constant ggml_metal_kargs_mul_mm & args [[buffer(0)]],
++        device const uchar   * row_bexp         [[buffer(1)]],
++        device const typename S::a_t * A        [[buffer(2)]],
++        device const typename S::b_t * B        [[buffer(3)]],
++        device const ushort4 * side             [[buffer(4)]],
++        device const char    * srcB             [[buffer(5)]],
++        device       char    * dst              [[buffer(6)]],
++        threadgroup  char    * shmem            [[threadgroup(0)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int NRB   = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
++    constexpr int NRA   = NRA_VAL;
++    constexpr int NK    = 64;
++    constexpr int PARTS = 128 / NRA;
++    constexpr int STEP  = NK / PARTS;
++    constexpr int NLPT  = STEP / 16;
++
++    const int K = args.ne00;
++    const int M = args.ne0;
++    const int N = args.ne1;
++
++    const int ra = tgpig.y * NRA;
++    const int rb = tgpig.x * NRB;
++    const int tileM = min(NRA, M - ra);
++    const int tileN = min(NRB, N - rb);
++
++    threadgroup bfloat * sa = (threadgroup bfloat *) shmem;
++
++    const short  row  = tiitg / PARTS;
++    const short  part = tiitg % PARTS;
++    const bool   live = row < tileM;
++    const uint   r    = ra + (live ? row : 0);
++    const uint   bexp = row_bexp[r];
++    const size_t at   = (size_t) r * (K >> 4);
++
++    device float * ptrB = (device float *) srcB;
++    const int strideB = args.nb11 / sizeof(float);
++
++    mpp::tensor_ops::matmul2d<
++        mpp::tensor_ops::matmul2d_descriptor(
++            NRB, NRA, static_cast<int>(dynamic_extent), false, true, true,
++            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++        execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
++
++    using tA_t = decltype(tensor(sa,   dextents<int32_t, 2>(NK, NRA), array<int, 2>({1, NK})));
++    using tB_t = decltype(tensor(ptrB, dextents<int32_t, 2>(K, N),    array<int, 2>({1, strideB})));
++    auto cT = mm.template get_destination_cooperative_tensor<tB_t, tA_t, float>();
++
++    int buf = 0;
++    for (int k = 0; k < K; k += NK) {
++        threadgroup bfloat * sa_cur = sa + buf * NRA * NK;
++        const int c = k + part * STEP;
++
++        if (live && c < K) {
++            threadgroup ushort4 * out = (threadgroup ushort4 *) (sa_cur + row * NK + part * STEP);
++            FOR_UNROLL (short l = 0; l < NLPT; ++l) {
++                const size_t i = at + (c >> 4) + l;
++                ushort4 w[4];
++                prevec_lane_weights<S>(A + i, B + i, side, bexp, false, w);
++                FOR_UNROLL (short j = 0; j < 4; ++j) {
++                    out[l * 4 + j] = w[j];
++                }
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        const int kext = min(NK, K - k);
++        auto tA = tensor(sa_cur, dextents<int32_t, 2>(kext, tileM), array<int, 2>({1, NK}));
++        auto tB = tensor(ptrB + (size_t) rb * strideB + k, dextents<int32_t, 2>(kext, tileN), array<int, 2>({1, strideB}));
++        mm.run(tB, tA, cT);
++
++        buf ^= 1;
++    }
++
++    auto tD = tensor((device float *) dst + (uint64_t) rb * M + ra, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
++    cT.store(tD);
++}
++
++#define PREVEC_LANE_MM(NAME, SPLIT, NRA) \
++template [[host_name(NAME)]] \
++kernel decltype(kernel_prevec_mul_mm_exact<prevec_##SPLIT, 64>) kernel_prevec_mul_mm_exact<prevec_##SPLIT, NRA>;
++
++#define PREVEC_LANE_MMS(SPLIT)                                         \
++PREVEC_LANE_MM("kernel_prevec_mul_mm_exact_" #SPLIT,        SPLIT, 64) \
++PREVEC_LANE_MM("kernel_prevec_mul_mm_exact_" #SPLIT "_m32", SPLIT, 32)
++
++PREVEC_LANE_MMS(84)
++PREVEC_LANE_MMS(66)
++
++// MoE direct mul_mm_id (Tensor API): bit-identical to kernel_mul_mm_id_tensor_bf16_f32
++template<typename S>
++kernel void kernel_prevec_mul_mm_id_tensor_exact(
++        constant ggml_metal_kargs_mul_mm_id & args      [[buffer(0)]],
++        device const uchar * region_a                   [[buffer(1)]],
++        device const uchar * region_b                   [[buffer(2)]],
++        device const ggml_metal_prevec_expert_entry * entries [[buffer(3)]],
++        device const char  * src1                       [[buffer(4)]],
++        device const char  * htpe                       [[buffer(5)]],
++        device const char  * hids                       [[buffer(6)]],
++        device       char  * dst                        [[buffer(7)]],
++        threadgroup  char  * shmem                      [[threadgroup(0)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    constexpr int NR0 = 64;
++    constexpr int NR1 = 32;
++    constexpr int NK  = 32;
++    constexpr int NL0 = NK / 16;
++    constexpr int NL1 = NK / 8;
++    constexpr short NR1H = NR1 / 2;
++    constexpr size_t BUF_BYTES = (NR0 + NR1) * NK * sizeof(bfloat);
++
++    threadgroup float * sc = (threadgroup float *) (shmem);
++
++    const int tile = tgpig.x;
++    const int r0   = tgpig.y * NR0;
++
++    device const uint32_t * tpe_u32 = (device const uint32_t *) htpe;
++    device const int32_t  * ids_i32 = (device const int32_t  *) hids;
++
++    if (tile >= (int) tpe_u32[0]) {
++        return;
++    }
++
++    const int   im  = tpe_u32[1 + 3 * tile];
++    const int   idb = tpe_u32[1 + 3 * tile + 1];
++    const short nr1 = (short) ((tpe_u32[1 + 3 * tile + 2] < NR1) ? tpe_u32[1 + 3 * tile + 2] : NR1);
++    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
++
++    const short lr0 = ((short) tiitg / NL0) < nr0 ? ((short) tiitg / NL0) : nr0 - 1;
++    const short il0 = tiitg % NL0;
++    const short iy  = 8 * (tiitg % NL1);
++
++    const ggml_metal_prevec_expert_entry ent = entries[im];
++    const uint r    = (uint) (r0 + lr0);
++    const uint nl   = (uint) args.ne00 >> 4;
++    const uint bexp = (region_a + (size_t) ent.base_exp_off)[r];
++    device const typename S::a_t * A_row = (device const typename S::a_t *) (region_a + (size_t) ent.a_off) + (size_t) r * nl;
++    device const typename S::b_t * B_row = (device const typename S::b_t *) (region_b + (size_t) ent.b_off) + (size_t) r * nl;
++    device const ushort4 * side  = (device const ushort4 *) (region_a + (size_t) ent.side_off);
++
++    using tA_t = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
++    using tB_t = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
++
++    mpp::tensor_ops::matmul2d<
++        mpp::tensor_ops::matmul2d_descriptor(NR1H, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++        execution_simdgroups<4>> mm;
++
++    const short lr1 = ((short) tiitg / NL1) < nr1 ? ((short) tiitg / NL1) : nr1 - 1;
++    const int   id  = ids_i32[idb + lr1];
++    const short i11 = (id % args.ne20) % args.ne11;
++    const int   i12 = (id / args.ne20);
++
++    device const float * y = (device const float *) (src1
++        + args.nb12 * i12
++        + args.nb11 * i11
++        + args.nb10 * iy);
++
++    const bool has_hi = nr1 > NR1H;
++
++    auto cT0 = mm.get_destination_cooperative_tensor<tB_t, tA_t, float>();
++    auto cT1 = mm.get_destination_cooperative_tensor<tB_t, tA_t, float>();
++
++    int buf = 0;
++    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
++        threadgroup bfloat * sa_cur = (threadgroup bfloat *) (shmem + buf * BUF_BYTES);
++        threadgroup bfloat * sb_cur = sa_cur + NR0 * NK;
++
++        const uint lane_idx = (uint) (loop_k >> 4) + (uint) il0;
++        ushort4 w[4];
++        prevec_lane_weights<S>(A_row + lane_idx, B_row + lane_idx, side, bexp, false, w);
++
++        threadgroup ushort4 * sa4 = (threadgroup ushort4 *) (sa_cur + (tiitg >> 1) * NK + il0 * 16);
++        FOR_UNROLL (short j = 0; j < 4; ++j) {
++            sa4[j] = w[j];
++        }
++
++        const short sx = tiitg % NL1;
++        const short sy = (tiitg / NL1) / 8;
++        const short ly = (tiitg / NL1) % 8;
++        *(threadgroup bfloat2x4 *) (sb_cur + NK * (8 * sy + ly) + 8 * sx) = (bfloat2x4) (*((device float2x4 *) y));
++
++        y += NK;
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        auto tA  = tA_t(sa_cur,             dextents<int32_t, 2>(NK, NR0));
++        auto tB0 = tB_t(sb_cur,             dextents<int32_t, 2>(NK, NR1H));
++        auto sA  = tA.slice(0, 0);
++        auto sB0 = tB0.slice(0, 0);
++        mm.run(sB0, sA, cT0);
++
++        if (has_hi) {
++            auto tB1 = tB_t(sb_cur + NR1H * NK, dextents<int32_t, 2>(NK, NR1H));
++            auto sB1 = tB1.slice(0, 0);
++            mm.run(sB1, sA, cT1);
++        }
++
++        buf ^= 1;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc,              dextents<int32_t, 2>(NR0, NR1H));
++    cT0.store(tC0);
++
++    if (has_hi) {
++        auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1H * NR0, dextents<int32_t, 2>(NR0, NR1H));
++        cT1.store(tC1);
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (short j = sgitg; j < nr1; j += 4) {
++        const int id = ids_i32[idb + j];
++        const short ide = id % args.ne20;
++        const int   idt = id / args.ne20;
++
++        device float  * D  = (device float  *) dst + r0 + (uint64_t) ide * args.ne0 + (uint64_t) idt * args.ne1 * args.ne0;
++        device float4 * D4 = (device float4 *) D;
++
++        threadgroup float  * C  = (threadgroup float  *) shmem + j * NR0;
++        threadgroup float4 * C4 = (threadgroup float4 *) C;
++
++        int i = tiisg;
++        for (; i < nr0 / 4; i += 32) {
++            *(D4 + i) = *(C4 + i);
++        }
++
++        i = (4 * (nr0 / 4)) + tiisg;
++        for (; i < nr0; i += 32) {
++            *(D + i) = *(C + i);
++        }
++    }
++}
++
++#define PREVEC_LANE_MM_ID(SPLIT) \
++template [[host_name("kernel_prevec_mul_mm_id_tensor_exact_" #SPLIT)]] \
++kernel decltype(kernel_prevec_mul_mm_id_tensor_exact<prevec_##SPLIT>) kernel_prevec_mul_mm_id_tensor_exact<prevec_##SPLIT>;
++
++PREVEC_LANE_MM_ID(84)
++PREVEC_LANE_MM_ID(66)
++
++#endif
++
++// fused few-row MMA (4..16 cols): bit-identical to kernel_mul_mv_mma_bf16_f32
++constant short FC_prevec_mma_nsg [[function_constant(FC_MUL_MV_MMA + 0)]];
++constant bool  FC_prevec_mma_add [[function_constant(FC_MUL_MV_MMA + 5)]];
++
++template<typename S, short NT, short RT>
++kernel void kernel_prevec_mul_mv_mma_exact(
++        constant ggml_metal_kargs_mul_mv_ext & args [[buffer(0)]],
++        device const uchar   * row_bexp             [[buffer(1)]],
++        device const typename S::a_t * A            [[buffer(2)]],
++        device const typename S::b_t * B            [[buffer(3)]],
++        device const ushort4 * side                 [[buffer(4)]],
++        device const char    * src1                 [[buffer(5)]],
++        device       char    * dst                  [[buffer(6)]],
++        device const char    * src2                 [[buffer(7)]],
++        threadgroup  char    * shmem                [[threadgroup(0)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    const short NSG = FC_prevec_mma_nsg;
++
++    const short fm  = ((tiisg / 4) & 4) + ((tiisg / 2) % 4);
++    const short fn  = ((tiisg / 4) & 2) * 2 + (tiisg % 2) * 2;
++    const int   i01 = tgpig.x * (8 * NT);
++    const int   i11 = tgpig.y * (8 * RT);
++
++    const uint nl = (uint) args.ne00 >> 4;
++
++    uint row_idx[NT];
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        row_idx[t] = (uint) min(i01 + 8 * t + fm, args.ne01 - 1);
++    }
++
++    device const float4 * y[RT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short e = 0; e < 2; ++e) {
++            const int r1 = min(i11 + 8 * rt + fn + e, args.ne11 - 1);
++            y[rt][e] = (device const float4 *) (src1 + (uint64_t) r1 * args.nb11) + 4 * (fm / 2) + 2 * (fm % 2);
++        }
++    }
++
++    simdgroup_float8x8 mc[RT][NT];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            mc[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++        }
++    }
++
++    const int nch = args.ne00 / 64;
++
++    for (int g = sgitg; g < nch; g += NSG) {
++        simdgroup_float8x8 mb[RT][8];
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            const float4 a0 = y[rt][0][16 * g + 0];
++            const float4 a1 = y[rt][0][16 * g + 1];
++            const float4 b0 = y[rt][1][16 * g + 0];
++            const float4 b1 = y[rt][1][16 * g + 1];
++            FOR_UNROLL (short s = 0; s < 4; ++s) {
++                mb[rt][s    ].thread_elements()[0] = a0[s];
++                mb[rt][s    ].thread_elements()[1] = b0[s];
++                mb[rt][s + 4].thread_elements()[0] = a1[s];
++                mb[rt][s + 4].thread_elements()[1] = b1[s];
++            }
++        }
++
++        const uint ci = (uint) (4 * g + fn / 2);
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            const uint   r    = row_idx[t];
++            const size_t lane = (size_t) r * nl + ci;
++            ushort4 bits[4];
++            prevec_lane_weights<S>(A + lane, B + lane, side, row_bexp[r], false, bits);
++
++            const float4x4 w(
++                float4(as_type<bfloat4>(bits[0])),
++                float4(as_type<bfloat4>(bits[1])),
++                float4(as_type<bfloat4>(bits[2])),
++                float4(as_type<bfloat4>(bits[3])));
++
++            FOR_UNROLL (short s = 0; s < 8; ++s) {
++                simdgroup_float8x8 ma;
++                ma.thread_elements()[0] = w[s / 4    ][s % 4];
++                ma.thread_elements()[1] = w[s / 4 + 2][s % 4];
++
++                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                    simdgroup_multiply_accumulate(mc[rt][t], ma, mb[rt][s], mc[rt][t]);
++                }
++            }
++        }
++    }
++
++    threadgroup float * red = (threadgroup float *) shmem;
++
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            red[((sgitg * RT + rt) * NT + t) * 64 + 2 * tiisg + 0] = mc[rt][t].thread_elements()[0];
++            red[((sgitg * RT + rt) * NT + t) * 64 + 2 * tiisg + 1] = mc[rt][t].thread_elements()[1];
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    device       float * dst_f32 = (device       float *) dst;
++    device const float * res_f32 = (device const float *) src2;
++
++    for (short idx = sgitg * 32 + tiisg; idx < RT * NT * 64; idx += NSG * 32) {
++        float sum = 0.0f;
++        for (short sg = 0; sg < NSG; ++sg) {
++            sum += red[sg * (RT * NT * 64) + idx];
++        }
++
++        const short rt = idx / (NT * 64);
++        const short t  = (idx / 64) % NT;
++        const short l  = (idx % 64) / 2;
++        const short e  = idx % 2;
++
++        const int r0 = i01 + 8 * t  + (((l / 4) & 4) + ((l / 2) % 4));
++        const int r1 = i11 + 8 * rt + (((l / 4) & 2) * 2 + (l % 2) * 2) + e;
++
++        if (r0 < args.ne01 && r1 < args.ne11) {
++            const uint64_t i = (uint64_t) r1 * args.ne0 + r0;
++            dst_f32[i] = FC_prevec_mma_add ? sum + res_f32[i] : sum;
++        }
++    }
++}
++
++#define PREVEC_LANE_MV_MMA(SPLIT, NT, RT) \
++template [[host_name("kernel_prevec_mul_mv_mma_exact_" #SPLIT "_nt" #NT "_rt" #RT)]] \
++kernel decltype(kernel_prevec_mul_mv_mma_exact<prevec_##SPLIT, 1, 1>) kernel_prevec_mul_mv_mma_exact<prevec_##SPLIT, NT, RT>;
++
++#define PREVEC_LANE_MV_MMAS(SPLIT) \
++PREVEC_LANE_MV_MMA(SPLIT, 1, 1)    \
++PREVEC_LANE_MV_MMA(SPLIT, 2, 1)    \
++PREVEC_LANE_MV_MMA(SPLIT, 4, 1)    \
++PREVEC_LANE_MV_MMA(SPLIT, 1, 2)    \
++PREVEC_LANE_MV_MMA(SPLIT, 2, 2)    \
++PREVEC_LANE_MV_MMA(SPLIT, 4, 2)
++
++PREVEC_LANE_MV_MMAS(84)
++PREVEC_LANE_MV_MMAS(66)
++
++constant short FC_prevec_mv_ext_nsg   [[function_constant(FC_MUL_MV + 0)]];
++constant short FC_prevec_mv_ext_nxpsg [[function_constant(FC_MUL_MV + 1)]];
++
++template<typename S, short r1ptg>
++kernel void kernel_prevec_mul_mv_ext_exact(
++        constant ggml_metal_kargs_mul_mv_ext & args [[buffer(0)]],
++        device const uint8_t  * row_bexp            [[buffer(1)]],
++        device const typename S::a_t * A            [[buffer(2)]],
++        device const typename S::b_t * B            [[buffer(3)]],
++        device const ushort4  * side                [[buffer(4)]],
++        device const char     * src1                [[buffer(5)]],
++        device       char     * dst                 [[buffer(6)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    const short nsg   = FC_prevec_mv_ext_nsg;
++    const short nxpsg = FC_prevec_mv_ext_nxpsg;
++
++    const short tx    = tiisg % nxpsg;
++    const short ty    = tiisg / nxpsg;
++    const short nypsg = 32 / nxpsg;
++    const short r0ptg = nypsg * nsg;
++
++    const int i01 = tgpig.x * r0ptg + sgitg * nypsg + ty;
++    const int i11 = tgpig.y * r1ptg;
++
++    const uint   r        = (uint) min(i01, args.ne01 - 1);
++    const uint   nl       = (uint) args.ne00 >> 4;
++    const uint   bexp     = row_bexp[r];
++    const size_t row_lane = (size_t) r * nl;
++
++    const short  g         = tx >> 2;
++    const short  sub       = tx & 3;
++    const ushort peer_base = (ushort) (ty * nxpsg + (tx & ~3));
++
++    device const float4 * y4[r1ptg];
++    FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
++        y4[ir1] = (device const float4 *) (src1 + (uint64_t) min(i11 + ir1, args.ne11 - 1) * args.nb11) + tx;
++    }
++
++    float sumf[r1ptg];
++    FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
++        sumf[ir1] = 0.0f;
++    }
++
++    for (uint base_lane = 0u; base_lane < nl; base_lane += (uint) nxpsg) {
++        const uint lane_idx = base_lane + (uint) g + (uint) sub * (uint) (nxpsg >> 2);
++
++        ushort4 w[4];
++        prevec_lane_weights<S>(A + row_lane + lane_idx, B + row_lane + lane_idx, side, bexp, false, w);
++
++        uint2 lx_bits[4];
++        FOR_UNROLL (short s = 0; s < 4; ++s) {
++            const short src_k = (sub + s) & 3;
++            const short ch    = (sub - s) & 3;
++            lx_bits[ch] = simd_shuffle(as_type<uint2>(w[src_k]), (ushort) (peer_base + ch));
++        }
++
++        FOR_UNROLL (short ch = 0; ch < 4; ++ch) {
++            const float4 lw = float4(as_type<bfloat4>(lx_bits[ch]));
++            FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
++                sumf[ir1] += dot(lw, y4[ir1][ch * nxpsg]);
++            }
++        }
++
++        FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
++            y4[ir1] += 4 * nxpsg;
++        }
++    }
++
++    FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
++        if (nxpsg >= 32) sumf[ir1] += simd_shuffle_down(sumf[ir1], 16);
++        if (nxpsg >= 16) sumf[ir1] += simd_shuffle_down(sumf[ir1], 8);
++        if (nxpsg >= 8)  sumf[ir1] += simd_shuffle_down(sumf[ir1], 4);
++        if (nxpsg >= 4)  sumf[ir1] += simd_shuffle_down(sumf[ir1], 2);
++        if (nxpsg >= 2)  sumf[ir1] += simd_shuffle_down(sumf[ir1], 1);
++    }
++
++    if (tx == 0 && i01 < args.ne01) {
++        FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
++            if (i11 + ir1 < args.ne11) {
++                ((device float *) dst)[(uint64_t) (i11 + ir1) * args.ne0 + i01] = sumf[ir1];
++            }
++        }
++    }
++}
++
++#define PREVEC_LANE_MV_EXT(SPLIT, R1) \
++template [[host_name("kernel_prevec_mul_mv_ext_exact_" #SPLIT "_r1_" #R1)]] \
++kernel decltype(kernel_prevec_mul_mv_ext_exact<prevec_##SPLIT, 2>) kernel_prevec_mul_mv_ext_exact<prevec_##SPLIT, R1>;
++
++#define PREVEC_LANE_MV_EXTS(SPLIT) \
++PREVEC_LANE_MV_EXT(SPLIT, 2)       \
++PREVEC_LANE_MV_EXT(SPLIT, 3)
++
++PREVEC_LANE_MV_EXTS(84)
++PREVEC_LANE_MV_EXTS(66)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 802516b..cbc5817 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1427,6 +1427,18 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
+     }
+ }
+ 
++void llama_context::set_prevec_mode(int mode) {
++    for (auto & backend : backends) {
++        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
++        if (reg) {
++            auto * set_mode_fn = (void (*)(ggml_backend_t, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_prevec_set_mode");
++            if (set_mode_fn) {
++                set_mode_fn(backend.get(), mode);
++            }
++        }
++    }
++}
++
+ void llama_context::set_embeddings(bool value) {
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+@@ -4730,6 +4742,10 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
+     ctx->set_abort_callback(abort_callback, abort_callback_data);
+ }
+ 
++void llama_set_prevec_mode(llama_context * ctx, llama_prevec_mode mode) {
++    ctx->set_prevec_mode(mode);
++}
++
+ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
+     ctx->set_embeddings(embeddings);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..2f184c9 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -121,6 +121,8 @@ struct llama_context {
+ 
+     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
+ 
++    void set_prevec_mode(int mode);
++
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 2dbe9fa..00e4b52 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -125,6 +125,17 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
+ // Useful for testing purposes.
+ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+ 
++// EXACT multiplies like the BF16 kernels for the same number of columns
++// VERIFY uses the same weights, but with 2 to 16 columns it multiplies like BF16 does one column at a time
++enum llama_prevec_mode {
++    LLAMA_PREVEC_MODE_DRAFT  = 0, // the core bits only
++    LLAMA_PREVEC_MODE_EXACT  = 1,
++    LLAMA_PREVEC_MODE_VERIFY = 2,
++};
++
++// what the next batches of this context read from a .pvx model (default: EXACT), no effect on other models
++LLAMA_API void llama_set_prevec_mode(struct llama_context * ctx, enum llama_prevec_mode mode);
++
+ // span id of an entry, 0 (default) = no span
+ // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
+ // with mean, cls or last pooling, each span is pooled instead of each sequence
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..cd8e4d7 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1,6 +1,7 @@
+ #include "llama-model-loader.h"
+ 
+ #include "ggml-alloc.h"
++#include "ggml-prevec.h"
+ #include "ggml.h"
+ #include "gguf.h"
+ #include "llama-hparams.h"
+@@ -15,6 +16,11 @@
+ #include <regex>
+ #include <unordered_set>
+ 
++#if defined(__APPLE__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+ static const size_t GiB = 1024*MiB;
+@@ -572,7 +578,40 @@ llama_model_loader::llama_model_loader(
+             /*.ctx      = */ &ctx,
+         };
+ 
+-        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
++        if (FILE * fp = ggml_fopen(fname.c_str(), "rb")) {
++            ggml_prevec_header phdr;
++            if (std::fread(&phdr, 1, sizeof(phdr), fp) == sizeof(phdr) && ggml_prevec_is_container(&phdr)) {
++                const char * bad = ggml_prevec_check_header(&phdr, llama_file(fname.c_str(), "rb", false).size());
++                if (bad) {
++                    std::fclose(fp);
++                    throw std::runtime_error(format("'%s' cannot be loaded: %s", fname.c_str(), bad));
++                }
++                this->is_prevec_container   = true;
++                this->prevec_path           = fname;
++                this->prevec_region0_offset = phdr.region0_offset;
++                this->prevec_region0_size   = phdr.region0_size;
++                // a mapping of the whole file would hold Region A and B a second time, the Metal backend maps them itself
++                this->use_mmap              = false;
++#if defined(_WIN32)
++                const int seek_rc = _fseeki64(fp, (int64_t) phdr.region0_offset, SEEK_SET);
++#else
++                const int seek_rc = fseeko(fp, (off_t) phdr.region0_offset, SEEK_SET);
++#endif
++                if (seek_rc != 0) {
++                    std::fclose(fp);
++                    throw std::runtime_error(format("%s: failed to seek to Region 0 GGUF in %s", __func__, fname.c_str()));
++                }
++                metadata_ptr.reset(gguf_init_from_file_ptr(fp, params));
++                LLAMA_LOG_INFO("%s: PREVEC container '%s' (split %u+%u, GGUF at 0x%llx, %.2f MiB)\n",
++                    __func__, fname.c_str(), (unsigned) phdr.a_bits, (unsigned) phdr.b_bits,
++                    (unsigned long long) phdr.region0_offset, (double) phdr.region0_size / (1024.0 * 1024.0));
++            }
++            std::fclose(fp);
++        }
++
++        if (!this->is_prevec_container) {
++            metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
++        }
+         metadata = metadata_ptr.get();
+         if (metadata == nullptr) {
+             throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
+@@ -595,7 +634,7 @@ llama_model_loader::llama_model_loader(
+             }
+             n_elements += ggml_nelements(cur);
+             n_bytes    += ggml_nbytes(cur);
+-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
++            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur, is_prevec_container));
+         }
+         auto paths = splits;
+         uint16_t n_split = 0;
+@@ -794,7 +833,7 @@ llama_model_loader::llama_model_loader(
+             }
+             n_elements += ggml_nelements(cur);
+             n_bytes    += ggml_nbytes(cur);
+-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
++            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur, is_prevec_container));
+         }
+     } else {
+         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
+@@ -1730,6 +1769,18 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w,
+     return data;
+ }
+ 
++#if defined(__APPLE__)
++// a tensor that was copied to a buffer would stay in the page cache too
++static void drop_page_cache(int fd, size_t offs, size_t size) {
++    const size_t pad = offs % (size_t) sysconf(_SC_PAGESIZE);
++    void * addr = mmap(nullptr, pad + size, PROT_READ, MAP_SHARED, fd, (off_t) (offs - pad));
++    if (addr != MAP_FAILED) {
++        msync(addr, pad + size, MS_INVALIDATE);
++        munmap(addr, pad + size);
++    }
++}
++#endif
++
+ bool llama_model_loader::load_all_data(
+         struct ggml_context * ctx,
+         std::vector<ggml_backend_buffer_t> & bufs,
+@@ -1866,10 +1917,22 @@ bool llama_model_loader::load_all_data(
+     ggml_backend_buffer_ptr read_buf;
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
++        if (is_prevec_container && cur->extra != nullptr && cur->buffer != nullptr && weight != nullptr && weight->idx == 0 &&
++            weight->offs >= prevec_region0_offset + prevec_region0_size) {
++            size_done += ggml_nbytes(cur);
++            continue;
++        }
+         if (weight == nullptr) {
+             // this can happen with split experts models
+             continue;
+         }
++        // in a container, Region A and B follow the GGUF, so the end of the file is not the end of its data
++        const size_t data_end = is_prevec_container && weight->idx == 0 ? prevec_region0_offset + prevec_region0_size : files.at(weight->idx)->size();
++        if (weight->offs + ggml_nbytes(cur) > data_end) {
++            throw std::runtime_error(format(
++                "tensor '%s' is not in the GGUF of the container, and no packed matrix of that name was attached",
++                ggml_get_name(cur)));
++        }
+ 
+         if (progress_callback) {
+             if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+@@ -2011,6 +2074,11 @@ bool llama_model_loader::load_all_data(
+                     }
+                 }
+             }
++#if defined(__APPLE__)
++            if (is_prevec_container) {
++                drop_page_cache(file->file_id(), weight->offs, n_size);
++            }
++#endif
+         }
+ 
+         size_done += n_size;
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db739..a41ca4c 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -35,14 +35,15 @@ struct llama_model_loader {
+ 
+         ggml_tensor * tensor;
+ 
+-        llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
++        // in a .pvx the data of the packed matrices is not in the embedded GGUF, so it lies past its end
++        llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor, bool in_container = false) : idx(idx), tensor(tensor) {
+             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
+             if (tensor_idx < 0) {
+                 throw std::runtime_error(format("tensor '%s' not found in the model", ggml_get_name(tensor)));
+             }
+ 
+             offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
+-            if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
++            if (offs + ggml_nbytes(tensor) < offs || (!in_container && offs + ggml_nbytes(tensor) > file->size())) {
+                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
+             }
+         }
+@@ -83,6 +84,11 @@ struct llama_model_loader {
+     bool no_alloc;
+     bool load_mtp;
+ 
++    bool        is_prevec_container   = false;
++    std::string prevec_path;
++    uint64_t    prevec_region0_offset = 0;
++    uint64_t    prevec_region0_size   = 0;
++
+     // handle TENSOR_READ_LAZY
+     // use case: keep PLE / engrams embd tensors on disk, read them on demand
+     struct lazy_read {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 57d3a03..2f55b2c 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "ggml.h"
+ #include "ggml-cpp.h"
++#include "ggml-prevec.h"
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -1469,7 +1470,12 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
+ 
+ struct llama_model::impl {
+     impl() = default;
+-    ~impl() = default;
++    ~impl() {
++        if (prevec_ctx && prevec_free_fn) {
++            prevec_free_fn(prevec_ctx);
++            prevec_ctx = nullptr;
++        }
++    }
+ 
+     uint64_t n_elements = 0;
+ 
+@@ -1505,6 +1511,13 @@ struct llama_model::impl {
+     bool has_tensor_overrides;
+ 
+     std::vector<float> tensor_split_owned;
++
++    void * prevec_ctx = nullptr;
++    void (*prevec_free_fn)(void *) = nullptr;
++
++    // GPU memory of the packed weights, and the BF16 size that the buffer types count for them (no_alloc only)
++    size_t                                       prevec_size = 0;
++    std::map<ggml_backend_buffer_type_t, size_t> prevec_raw;
+ };
+ 
+ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
+@@ -2027,7 +2040,118 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_prec_policy(ml);
+ 
+-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    using prevec_attach_kept_fn_t = void (*)(struct ggml_tensor * const *, size_t);
++    prevec_attach_kept_fn_t prevec_attach_kept_fn = nullptr;
++
++    const char * prevec_mode_env = std::getenv("LLAMA_PREVEC_MODE");
++    const bool core_only = prevec_mode_env && std::strcmp(prevec_mode_env, "draft") == 0;
++    if (ml.is_prevec_container && prevec_mode_env && prevec_mode_env[0] != '\0' && !core_only && std::strcmp(prevec_mode_env, "exact") != 0) {
++        LLAMA_LOG_WARN("%s: LLAMA_PREVEC_MODE takes exact or draft, using exact instead of '%s'\n", __func__, prevec_mode_env);
++    }
++
++    const auto is_packed = [&](const ggml_tensor * t) {
++        // the GGUF in a .pvx lists the packed weights past its own end
++        const auto * w = ml.get_weight(ggml_get_name(t));
++        return w && w->offs >= ml.prevec_region0_offset + ml.prevec_region0_size;
++    };
++
++    // the device that computes keeps the weights resident, so it has to be the one that loads them
++    ggml_backend_reg_t mtl_reg    = ggml_backend_reg_by_name("MTL");
++    ggml_backend_dev_t prevec_dev = nullptr;
++    size_t             prevec_kept_bytes = 0;
++    std::set<const ggml_tensor *> on_metal;
++    if (ml.is_prevec_container) {
++        if (!mtl_reg) {
++            throw std::runtime_error(format("'%s' is a PREVEC container, which only Metal can read, but the Metal backend was not found", ml.prevec_path.c_str()));
++        }
++        for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ctx_key.buft);
++            if (!dev || ggml_backend_dev_backend_reg(dev) != mtl_reg) {
++                continue;
++            }
++            for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
++                prevec_dev = dev;
++                on_metal.insert(cur);
++                prevec_kept_bytes += is_packed(cur) ? 0 : ggml_backend_buft_get_alloc_size(ctx_key.buft, cur);
++            }
++        }
++    }
++
++    bool prevec_skip_raw = false;
++    if (ml.is_prevec_container && !ml.no_alloc) {
++        const char * prevec_path = ml.prevec_path.c_str();
++        prevec_skip_raw = true;
++
++        using prevec_load_fn_t    = void * (*)(ggml_backend_dev_t, const char *, bool, size_t);
++        using prevec_attach_fn_t  = bool   (*)(void *, struct ggml_tensor *);
++        using prevec_free_fn_t    = void   (*)(void *);
++        using prevec_size_fn_t    = size_t (*)(const void *);
++        using prevec_entries_fn_t = const ggml_prevec_entry * (*)(const void *, uint32_t *);
++
++        auto load_fn    = (prevec_load_fn_t)    ggml_backend_reg_get_proc_address(mtl_reg, "ggml_backend_metal_prevec_load");
++        auto attach_fn  = (prevec_attach_fn_t)  ggml_backend_reg_get_proc_address(mtl_reg, "ggml_metal_prevec_attach_tensor");
++        auto free_fn    = (prevec_free_fn_t)    ggml_backend_reg_get_proc_address(mtl_reg, "ggml_metal_prevec_free");
++        auto size_fn    = (prevec_size_fn_t)    ggml_backend_reg_get_proc_address(mtl_reg, "ggml_metal_prevec_size");
++        auto entries_fn = (prevec_entries_fn_t) ggml_backend_reg_get_proc_address(mtl_reg, "ggml_metal_prevec_entries");
++
++        prevec_attach_kept_fn = (prevec_attach_kept_fn_t) ggml_backend_reg_get_proc_address(mtl_reg, "ggml_metal_prevec_attach_kept");
++
++        if (!load_fn || !attach_fn || !free_fn || !size_fn || !entries_fn || !prevec_attach_kept_fn) {
++            throw std::runtime_error(format("'%s' is a PREVEC container, but the Metal backend does not export PREVEC loader hooks", prevec_path));
++        }
++        if (!prevec_dev) {
++            throw std::runtime_error(format("'%s' is a PREVEC container, which only Metal can read: offload all layers with -ngl 99", prevec_path));
++        }
++
++        void * prevec_ctx = load_fn(prevec_dev, prevec_path, core_only, prevec_kept_bytes);
++        if (!prevec_ctx) {
++            throw std::runtime_error(format("failed to load PREVEC container '%s'", prevec_path));
++        }
++        pimpl->prevec_ctx     = prevec_ctx;
++        pimpl->prevec_free_fn = free_fn;
++        pimpl->prevec_size    = size_fn(prevec_ctx);
++
++        uint32_t n_entries = 0;
++        const ggml_prevec_entry * entries = entries_fn(prevec_ctx, &n_entries);
++        std::map<const ggml_tensor *, int64_t> n_matrices;
++        for (uint32_t i = 0; i < n_entries; ++i) {
++            const auto & e = entries[i];
++            const auto * w = ml.get_weight(e.name);
++            if (!w || w->tensor->ne[0] != e.cols || w->tensor->ne[1] != e.rows || w->tensor->ne[2] <= e.expert || w->tensor->ne[3] != 1) {
++                throw std::runtime_error(format("'%s' is damaged: its GGUF has no matrix of %u x %u for the table entry '%s', expert %u",
++                    prevec_path, e.rows, e.cols, e.name, e.expert));
++            }
++            n_matrices[w->tensor]++;
++        }
++        for (const auto & [tensor, n] : n_matrices) {
++            if (n != tensor->ne[2]) {
++                throw std::runtime_error(format("'%s' is damaged: it has %lld of the %lld experts of '%s'",
++                    prevec_path, (long long) n, (long long) tensor->ne[2], ggml_get_name(tensor)));
++            }
++        }
++
++        int attached = 0;
++        int attached_moe = 0;
++        size_t skipped_raw_bytes = 0;
++        for (const auto & [name, tensor] : tensors_by_name) {
++            if (!tensor || !attach_fn(prevec_ctx, tensor)) {
++                if (tensor && is_packed(tensor)) {
++                    throw std::runtime_error(format("'%s' is damaged: its table has no entry for '%s'", prevec_path, ggml_get_name(tensor)));
++                }
++                continue;
++            }
++            if (on_metal.find(tensor) == on_metal.end()) {
++                throw std::runtime_error(format("tensor '%s' is stored in a PREVEC container, which only Metal can read: offload all layers with -ngl 99", ggml_get_name(tensor)));
++            }
++            ++(tensor->ne[2] > 1 ? attached_moe : attached);
++            skipped_raw_bytes += ggml_nbytes(tensor);
++        }
++        LLAMA_LOG_INFO("%s: PREVEC attached %d linear + %d MoE expert tensors (mode=%s, skipped=%.2f GiB, path=%s)\n",
++            __func__, attached, attached_moe, core_only ? "draft" : "exact",
++            (double) skipped_raw_bytes / (1024.0 * 1024.0 * 1024.0), prevec_path);
++    }
++
++    ml.init_mappings(!prevec_skip_raw, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+     // create the backend buffers
+@@ -2067,7 +2191,55 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
+         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+ 
+-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
++        std::vector<ggml_tensor *> prevec_tensors;
++        std::vector<ggml_tensor *> non_prevec_tensors;
++        if (prevec_skip_raw) {
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++                if (t->extra != nullptr) {
++                    prevec_tensors.push_back(t);
++                } else {
++                    non_prevec_tensors.push_back(t);
++                }
++            }
++        }
++
++        if (!prevec_tensors.empty()) {
++            pimpl->prevec_raw[buft] = 0;
++
++            ggml_backend_buffer_t dummy_buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 64);
++            if (dummy_buf == nullptr) {
++                throw std::runtime_error(format("unable to allocate %s dummy buffer", ggml_backend_buft_name(buft)));
++            }
++            void * dummy_ptr = ggml_backend_buffer_get_base(dummy_buf);
++            if (dummy_ptr == nullptr) {
++                dummy_ptr = (void *) (uintptr_t) 0x10;
++            }
++            for (ggml_tensor * t : prevec_tensors) {
++                t->buffer = dummy_buf;
++                t->data   = dummy_ptr;
++            }
++            bufs.emplace_back(dummy_buf);
++
++            if (!non_prevec_tensors.empty()) {
++                const size_t align = ggml_backend_buft_get_alignment(buft);
++                size_t compact_size = 0;
++                for (ggml_tensor * t : non_prevec_tensors) {
++                    const size_t t_size = ggml_backend_buft_get_alloc_size(buft, t);
++                    compact_size = ((compact_size + align - 1) / align) * align + t_size;
++                }
++                compact_size = ((compact_size + align - 1) / align) * align;
++                ggml_backend_buffer_t real_buf = ggml_backend_buft_alloc_buffer(buft, compact_size);
++                if (real_buf == nullptr) {
++                    throw std::runtime_error(format("unable to allocate %s compact buffer", ggml_backend_buft_name(buft)));
++                }
++                ggml_tallocr alloc = ggml_tallocr_new(real_buf);
++                for (ggml_tensor * t : non_prevec_tensors) {
++                    ggml_tallocr_alloc(&alloc, t);
++                }
++                prevec_attach_kept_fn(non_prevec_tensors.data(), non_prevec_tensors.size());
++                bufs.emplace_back(real_buf);
++            }
++        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+             GGML_ASSERT(!ml.no_alloc);
+             const size_t max_size = ggml_get_max_tensor_size(ctx);
+ 
+@@ -2091,10 +2263,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         } else {
+             ggml_backend_buffer_t buf;
+             if (ml.no_alloc) {
++                using prevec_estimate_fn_t = size_t (*)(ggml_backend_dev_t, const char *, bool, size_t);
++                auto prevec_estimate_fn = !ml.is_prevec_container ? nullptr :
++                    (prevec_estimate_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_metal_prevec_estimate");
+                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
+                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++                    if (prevec_estimate_fn && is_packed(t)) {
++                        pimpl->prevec_raw[buft] += ggml_backend_buft_get_alloc_size(buft, t);
++                    }
+                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
+                 }
++                if (pimpl->prevec_raw.count(buft) && pimpl->prevec_size == 0) {
++                    pimpl->prevec_size = prevec_estimate_fn(dev, ml.prevec_path.c_str(), core_only, prevec_kept_bytes);
++                }
+             } else {
+                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+             }
+@@ -2668,6 +2849,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
+             }
+         }
+     }
++    for (const auto & [buft, raw] : pimpl->prevec_raw) {
++        ret[buft] -= std::min(ret[buft], raw);
++    }
++    if (!pimpl->prevec_raw.empty()) {
++        ret[pimpl->prevec_raw.begin()->first] += pimpl->prevec_size;
++    }
+     return ret;
+ }
+ 
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 2c93e16..2bc6c40 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -3231,6 +3231,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+     std::vector<std::string> splits = {};
+     llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
+         fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr);
++    if (ml.is_prevec_container) {
++        throw std::runtime_error(format("'%s' is a PREVEC container: its Region A holds the core bits of the weights, not the weights, so it cannot be quantized", fname_inp.c_str()));
++    }
+     ml.init_mappings(false); // no prefetching
+ 
+     auto mparams = llama_model_default_params();
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 906cc3e..a2a1387 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -16,6 +16,7 @@
+ #include "build-info.h"
+ #include "common.h"
+ #include "fit.h"
++#include "ggml-prevec.h"
+ #include "llama.h"
+ #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+ #include "log.h"
+@@ -26,6 +27,7 @@
+ #include "base64.hpp"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstddef>
+ #include <cinttypes>
+ #include <deque>
+@@ -47,6 +49,85 @@
+ 
+ constexpr int HTTP_POLLING_SECONDS = 1;
+ 
++static const char * prevec_env(const char * name) {
++    const char * v = std::getenv(name);
++    return v && v[0] != '\0' ? v : nullptr;
++}
++
++static bool prevec_env_number(const char * name, double & out, bool is_int, bool warn) {
++    const char * v = prevec_env(name);
++    if (!v) {
++        return false;
++    }
++    char * end = nullptr;
++    const double parsed = std::strtod(v, &end);
++    if (end == v || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0 || (is_int && parsed != std::floor(parsed))) {
++        if (warn) {
++            SRV_WRN("%s takes %s above 0, ignoring '%s'\n", name, is_int ? "a whole number" : "a number", v);
++        }
++        return false;
++    }
++    out = parsed;
++    return true;
++}
++
++static bool prevec_env_int(const char * name, int & out, bool warn) {
++    double parsed = 0.0;
++    if (!prevec_env_number(name, parsed, true, warn)) {
++        return false;
++    }
++    out = (int) std::min(parsed, 1e9);
++    return true;
++}
++
++static bool prevec_env_float(const char * name, float & out) {
++    double parsed = 0.0;
++    if (!prevec_env_number(name, parsed, false, true)) {
++        return false;
++    }
++    out = (float) parsed;
++    return true;
++}
++
++static bool is_prevec_file(const std::string & path) {
++    FILE * fp = path.empty() ? nullptr : std::fopen(path.c_str(), "rb");
++    if (!fp) {
++        return false;
++    }
++    ggml_prevec_header header;
++    const size_t n = std::fread(&header, 1, sizeof(header), fp);
++    std::fclose(fp);
++    return n == sizeof(header) && ggml_prevec_is_container(&header);
++}
++
++// decode() throws, so the destructor sets the mode back
++struct prevec_mode_scope {
++    llama_context * ctx_tgt;
++    llama_context * ctx_dft;
++
++    prevec_mode_scope(llama_context * ctx_tgt, llama_context * ctx_dft, llama_prevec_mode mode) : ctx_tgt(ctx_tgt), ctx_dft(ctx_dft) {
++        set(mode);
++    }
++    ~prevec_mode_scope() {
++        set(LLAMA_PREVEC_MODE_EXACT);
++    }
++    prevec_mode_scope(const prevec_mode_scope &) = delete;
++
++    void set(llama_prevec_mode mode) const {
++        llama_set_prevec_mode(ctx_tgt, mode);
++        if (ctx_dft) {
++            llama_set_prevec_mode(ctx_dft, mode);
++        }
++    }
++};
++
++struct prevec_self_spec_params {
++    int   k        = 0;
++    int   min_k    = 1;
++    float conf_tok = 0.0f;
++    float conf_cum = 0.0f;
++};
++
+ static common_speculative_output_limits server_output_limits(const common_params & params) {
+     if (!params.mmproj.path.empty()) {
+         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
+@@ -61,8 +142,15 @@ static common_speculative_output_limits server_output_limits(const common_params
+         return { params.n_batch, 1 };
+     }
+ 
++    int32_t spec_n_max = common_speculative_n_max(&params.speculative);
++    if (spec_n_max == 0) {
++        int k = 0;
++        if (is_prevec_file(params.model.path) && prevec_env_int("LLAMA_PREVEC_SELF_SPEC", k, false)) {
++            spec_n_max = std::min(k, 64);
++        }
++    }
+     auto result = common_speculative_get_output_limits(
+-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
++            params.n_batch, params.n_parallel, spec_n_max);
+ 
+     result.total   = std::max<int32_t>(1, result.total);
+     result.per_seq = std::max<int32_t>(1, result.per_seq);
+@@ -303,6 +391,7 @@ struct server_slot {
+ 
+     // speculative decoding
+     common_speculative * spec;
++    prevec_self_spec_params prevec_self_spec;
+ 
+     llama_tokens spec_draft;
+ 
+@@ -589,7 +678,7 @@ struct server_slot {
+     }
+ 
+     bool can_speculate() const {
+-        return !!spec;
++        return !!spec || prevec_self_spec.k > 0;
+     }
+ 
+     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+@@ -1130,6 +1219,8 @@ private:
+ 
+     common_speculative_ptr spec;
+ 
++    prevec_self_spec_params prevec_self_spec;
++
+     bool add_bos_token = true;
+ 
+     int32_t n_ctx; // total context for all clients / slots
+@@ -1564,6 +1655,51 @@ private:
+             return false;
+         }
+ 
++        {
++            const bool has_prevec = is_prevec_file(params_base.model.path);
++            int k = 0;
++            const bool has_k = has_prevec && prevec_env_int("LLAMA_PREVEC_SELF_SPEC", k, true);
++            const char * prevec_mode = prevec_env("LLAMA_PREVEC_MODE");
++            const bool   core_only   = prevec_mode && std::strcmp(prevec_mode, "draft") == 0;
++            if (!has_prevec && prevec_env("LLAMA_PREVEC_SELF_SPEC")) {
++                SRV_WRN("%s", "LLAMA_PREVEC_SELF_SPEC is ignored: the model is not a .pvx file\n");
++            }
++            if (has_k && spec) {
++                SRV_WRN("%s", "LLAMA_PREVEC_SELF_SPEC is ignored: another speculative decoding is in use\n");
++            }
++            if (has_k && core_only && !spec) {
++                SRV_ERR("%s", "LLAMA_PREVEC_MODE=draft and LLAMA_PREVEC_SELF_SPEC cannot be used together\n");
++                return false;
++            }
++            if (has_k && !spec) {
++                if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
++                    SRV_WRN("%s", "LLAMA_PREVEC_SELF_SPEC is ignored: not supported for models with recurrent memory\n");
++                } else {
++                    const int n_batch = (int) llama_n_batch(ctx_tgt);
++                    prevec_self_spec.k = std::min(k, 64);
++                    if (prevec_self_spec.k > n_batch/params_base.n_parallel - 1) {
++                        prevec_self_spec.k = std::max(n_batch/params_base.n_parallel - 1, 0);
++                        SRV_WRN("LLAMA_PREVEC_SELF_SPEC=%d does not fit in the batch of %d tokens (-b) with %d slots, using %d\n", k, n_batch, params_base.n_parallel, prevec_self_spec.k);
++                    }
++                    float conf = 0.0f;
++                    int   min_k = 0;
++                    if (prevec_env_float("LLAMA_PREVEC_CONF_TOK", conf)) {
++                        prevec_self_spec.conf_tok = std::min(conf, 0.9999f);
++                    }
++                    if (prevec_env_float("LLAMA_PREVEC_CONF_CUM", conf)) {
++                        prevec_self_spec.conf_cum = std::min(conf, 0.9999f);
++                    }
++                    if (prevec_env_int("LLAMA_PREVEC_MIN_K", min_k, true)) {
++                        prevec_self_spec.min_k = std::min(min_k, prevec_self_spec.k);
++                    }
++                    if (prevec_self_spec.k > 0) {
++                        SRV_INF("PREVEC self-speculative decoding enabled (K_max=%d, min_K=%d, conf_tok=%.3f, conf_cum=%.3f, core draft -> exact verify)\n",
++                                prevec_self_spec.k, prevec_self_spec.min_k, prevec_self_spec.conf_tok, prevec_self_spec.conf_cum);
++                    }
++                }
++            }
++        }
++
+         for (int i = 0; i < params_base.n_parallel; i++) {
+             server_slot & slot = slots[i];
+ 
+@@ -1572,6 +1708,7 @@ private:
+             slot.ctx_dft = ctx_dft;
+             slot.mem.init(ctx_tgt, ctx_dft);
+             slot.spec    = spec.get();
++            slot.prevec_self_spec = prevec_self_spec;
+             slot.n_ctx   = n_ctx_slot();
+ 
+             slot.mctx                   = mctx;
+@@ -3923,11 +4060,85 @@ private:
+                         drafting.push_back(&slot);
+                     }
+                 }
++            } else if (slot.prevec_self_spec.k > 0) {
++                const int n_draft_max = std::min(slot.prevec_self_spec.k, slot.get_n_draft_max());
++                if (n_draft_max > 0 && slot.spec_draft.empty() && slot.spec_i_batch.empty()) {
++                    slot.spec_draft_q.clear();
++                    const llama_pos kv_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
++                    slot.spec_ckpt.update_pos(
++                            slot.prompt.n_tokens(),
++                            llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
++                            kv_max);
++
++                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++                    llama_batch_ext * d_batch = llama_batch_ext_init(ctx_tgt);
++                    llama_token cur_tok = slot.sampled;
++                    llama_pos   cur_pos = slot.prompt.tokens.pos_next();
++
++                    const bool use_conf_gate = slot.prevec_self_spec.conf_tok > 0.0f || slot.prevec_self_spec.conf_cum > 0.0f;
++                    const int  min_k         = std::max(1, std::min(slot.prevec_self_spec.min_k, n_draft_max));
++                    float      cum_conf      = 1.0f;
++
++                    const prevec_mode_scope draft_mode(ctx_tgt, nullptr, LLAMA_PREVEC_MODE_DRAFT);
++                    for (int d = 0; d < n_draft_max && d_batch != nullptr; ++d) {
++                        llama_batch_ext_clear(d_batch);
++                        const int32_t idx = llama_batch_ext_add_token(d_batch, slot.id, cur_tok);
++                        if (idx < 0) {
++                            break;
++                        }
++                        const llama_pos pos_val = cur_pos++;
++                        llama_batch_ext_set_pos(d_batch, idx, &pos_val);
++                        llama_batch_ext_set_output_logits(d_batch, idx, true);
++                        if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, d_batch) != 0) {
++                            break;
++                        }
++                        const float * logits = llama_get_logits_ith(ctx_tgt, 0);
++                        if (!logits) {
++                            break;
++                        }
++                        llama_token best_tok = 0;
++                        float best_val = logits[0];
++                        for (int32_t v = 1; v < n_vocab; ++v) {
++                            if (logits[v] > best_val) {
++                                best_val = logits[v];
++                                best_tok = v;
++                            }
++                        }
++                        slot.spec_draft.push_back(best_tok);
++                        cur_tok = best_tok;
++                        if (llama_vocab_is_eog(vocab, best_tok)) {
++                            break;
++                        }
++                        if (use_conf_gate) {
++                            float sum_exp = 0.0f;
++                            for (int32_t v = 0; v < n_vocab; ++v) {
++                                const float diff = logits[v] - best_val;
++                                if (diff > -20.0f) {
++                                    sum_exp += std::exp(diff);
++                                }
++                            }
++                            const float p_max = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 1.0f;
++                            cum_conf *= p_max;
++                            if (d + 1 >= min_k) {
++                                if ((slot.prevec_self_spec.conf_tok > 0.0f && p_max < slot.prevec_self_spec.conf_tok) ||
++                                    (slot.prevec_self_spec.conf_cum > 0.0f && cum_conf < slot.prevec_self_spec.conf_cum)) {
++                                    break;
++                                }
++                            }
++                        }
++                    }
++                    if (d_batch != nullptr) {
++                        llama_batch_ext_free(d_batch);
++                    }
++                    // the draft wrote KV entries from the core weights, the verify writes them again from the exact ones
++                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, kv_max + 1, -1);
++                    drafting.push_back(&slot);
++                }
+             }
+         });
+ 
+         // generate the actual drafts (if any)
+-        if (!drafting.empty()) {
++        if (spec && !drafting.empty()) {
+             queue_tasks.yield_to_queue([&]() {
+                 common_speculative_draft(spec.get());
+             });
+@@ -4680,10 +4891,21 @@ private:
+         }
+ 
+         bool has_output = false;
++        bool has_prompt = false;
++        bool has_draft  = false;
+         for (int i = off; i < off + batch.view.size(); ++i) {
+             has_output |= batch.tokens[i].output;
++            has_prompt |= batch.tokens[i].is_prompt;
++            has_draft  |= !batch.tokens[i].is_prompt && !slots[batch.tokens[i].id_slot].spec_draft.empty();
+         }
+ 
++        // a prompt must give the same bits as in the same batch of a BF16 model
++        const llama_prevec_mode prevec_mode = has_draft && !has_prompt ? LLAMA_PREVEC_MODE_VERIFY : LLAMA_PREVEC_MODE_EXACT;
++        if (has_draft) {
++            SRV_DBG("prevec batch: n_tokens = %d, prompt = %d, mode = %s\n", (int) batch.view.size(), (int) has_prompt, prevec_mode == LLAMA_PREVEC_MODE_VERIFY ? "verify" : "exact");
++        }
++        const prevec_mode_scope batch_mode(ctx_tgt, ctx_dft, prevec_mode);
++
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+@@ -4854,7 +5076,7 @@ private:
+                 // prompt evaluated for next-token prediction
+                 slot.state = SLOT_STATE_GENERATING;
+ 
+-                if (slot.can_speculate()) {
++                if (spec && slot.can_speculate()) {
+                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                 }
+             } else if (slot.state != SLOT_STATE_GENERATING) {
+@@ -4933,17 +5155,17 @@ private:
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+-                const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
++                const bool has_synth = spec && !common_speculative_get_synth_probs(spec.get()).empty();
+ 
+                 // drafters that fill no distribution fall back here
+                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+ 
+                 std::vector<llama_token> accepted;
+-                if (!synth_probs.empty()) {
++                if (has_synth) {
+                     // synthetic acceptance replaces verification entirely, so it comes first
+                     accepted = server_sample_and_accept_synth(
+                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
++                            common_speculative_get_synth_probs(spec.get()), slot.spec_synth_rng, slot.spec_is_replay);
+                 } else if (slot.spec_is_replay) {
+                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                 } else if (use_rejection) {
+@@ -4995,7 +5217,9 @@ private:
+                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                 }
+ 
+-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                if (spec) {
++                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                }
+ 
+                 slot.spec_draft = std::move(accepted);
+             }
+@@ -5016,7 +5240,7 @@ private:
+ 
+             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+             if (n_accepted_per_pos.empty()) {
+-                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
++                n_accepted_per_pos.resize(spec ? common_speculative_n_max(spec.get()) : slot.prevec_self_spec.k, 0);
+             }
+             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                 n_accepted_per_pos[i]++;

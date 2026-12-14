@@ -1,0 +1,17 @@
+[project]
+name = "prevec"
+version = "0.1.0"
+description = "Lossless BF16 weight container with a progressive bit split, for llama.cpp on Apple Silicon"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "gguf",
+    "numpy>=2.2.6,<3.0",
+    "protobuf>=4.21.0,<5.0.0",
+    "safetensors>=0.4.5",
+    "sentencepiece>=0.1.98,<0.3.0",
+    "torch>=2.6.0",
+    "transformers==4.57.6",
+]
+
+[tool.uv.sources]
+gguf = { path = "third_party/llama.cpp/gguf-py", editable = true }
